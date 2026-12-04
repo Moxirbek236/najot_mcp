@@ -26,6 +26,7 @@ from urllib.parse import parse_qs, parse_qsl, urlparse
 import httpx
 from dotenv import load_dotenv
 from mcp.server.fastmcp import FastMCP
+from mcp.types import ToolAnnotations
 
 # .env server.py bilan bir papkadan o'qiladi (Claude qaysi papkadan ishga tushirmasin)
 load_dotenv(pathlib.Path(__file__).resolve().parent / ".env")
@@ -64,6 +65,9 @@ MAX_OUTPUT = 20000          # chatga ketadigan matn uzunligi limiti
 MAX_ZIP_BYTES = 50 * 1024 * 1024
 WORKDIR = pathlib.Path(tempfile.gettempdir()) / "najot_unzipped"
 WORKDIR.mkdir(exist_ok=True)
+
+# Hamma toollar faqat o'qiydi: mijozlarga (ChatGPT, Claude) buni bildiramiz
+_RO = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True)
 
 # Transport: "stdio" (Claude Desktop/Code, lokal) yoki "http" (ChatGPT / masofaviy)
 TRANSPORT = os.environ.get("MCP_TRANSPORT", "stdio").lower()
@@ -132,13 +136,13 @@ def _render(r: httpx.Response) -> str:
     return _trim(f"HTTP {r.status_code}\n{body}")
 
 
-@mcp.tool()
+@mcp.tool(annotations=_RO)
 async def whoami() -> str:
     """Tokenning egasi (o'qituvchi profili). GET /api/staff/profile."""
     return _render(await _get("/api/staff/profile"))
 
 
-@mcp.tool()
+@mcp.tool(annotations=_RO)
 async def api_get(path: str, query: dict | None = None) -> str:
     """
     Faqat GET. path misol: '/api/staff/profile'. query: ixtiyoriy parametrlar.
@@ -197,22 +201,41 @@ def _extract(content: bytes, name: str) -> tuple[pathlib.Path, list[str]]:
     return out, files
 
 
-@mcp.tool()
-async def download_and_unzip(file_url_or_path: str) -> str:
+def _read_texts(folder: pathlib.Path, names: list[str], budget: int) -> tuple[list[dict], int]:
+    """Ochilgan fayllar ro'yxati; matnli/kod fayllarining mazmuni budget (belgi) doirasida qo'shiladi."""
+    items = []
+    for n in names:
+        item = {"path": n}
+        if pathlib.Path(n).suffix.lower() in TEXT_EXT and budget > 0:
+            full = (folder / n).read_text(encoding="utf-8", errors="replace")
+            txt = full[:min(6000, budget)]
+            budget -= len(txt)
+            item["content"] = txt
+            if len(full) > len(txt):
+                item["truncated"] = True  # to'liq o'qish uchun read_unzipped_file
+        items.append(item)
+    return items, budget
+
+
+@mcp.tool(annotations=_RO)
+async def download_and_unzip(file_url_or_path: str, max_chars: int = 20000) -> str:
     """
-    Fayl kaliti ('files/xxx.zip') yoki https havola bo'yicha GET bilan yuklab, zip bo'lsa ochadi.
+    Fayl kaliti ('files/xxx.zip') yoki https havola bo'yicha GET bilan yuklab, zip bo'lsa ochadi
+    va ochilgan fayllarning RO'YXATI + matnli/kod fayllari MAZMUNINI qaytaradi.
     Ruxsat etilgan hostlar: erp.api.najottalim.uz (token bilan) va r2.dev saqlagichi (tokensiz).
+    Kesilgan fayl ("truncated": true) ni read_unzipped_file bilan to'liq o'qing.
     """
     status, content = await _fetch_bytes(file_url_or_path)
     if status != 200:
         return f"HTTP {status}: fayl yuklanmadi."
     if len(content) > MAX_ZIP_BYTES:
         return "Fayl juda katta (50MB dan oshdi)."
-    out, files = _extract(content, file_url_or_path)
+    out, names = _extract(content, file_url_or_path)
+    files, _ = _read_texts(out, names, max_chars)
     return _trim(json.dumps({"folder": str(out), "files": files}, ensure_ascii=False, indent=2))
 
 
-@mcp.tool()
+@mcp.tool(annotations=_RO)
 def read_unzipped_file(folder: str, relative_path: str) -> str:
     """Ochilgan papkadagi matnli (kod) faylni o'qiydi."""
     base = pathlib.Path(folder).resolve()
@@ -252,13 +275,13 @@ def _items(j):
     return []
 
 
-@mcp.tool()
+@mcp.tool(annotations=_RO)
 async def get_profile() -> str:
     """Tizimga kirgan xodim profili. GET /profile"""
     return _render(await _rel("/profile"))
 
 
-@mcp.tool()
+@mcp.tool(annotations=_RO)
 async def get_permissions() -> str:
     """Xodim menyulari va huquqlari. GET /access-control/menus va /permissions"""
     a = await _rel("/access-control/menus")
@@ -266,7 +289,7 @@ async def get_permissions() -> str:
     return _trim("MENUS:\n" + _render(a) + "\n\nPERMISSIONS:\n" + _render(b))
 
 
-@mcp.tool()
+@mcp.tool(annotations=_RO)
 async def get_groups(page: int = 1, per_page: int = 50,
                      statuses: list[int] | None = None,
                      student_control_actions: list[str] | None = None) -> str:
@@ -277,7 +300,7 @@ async def get_groups(page: int = 1, per_page: int = 50,
     return _render(await _rel("/groups", params))
 
 
-@mcp.tool()
+@mcp.tool(annotations=_RO)
 async def get_group(group_id: int, with_extra: bool = False) -> str:
     """Guruh haqida ma'lumot. with_extra=True bo'lsa info, parameters va academics ham."""
     out = ["DETAILS:\n" + _render(await _rel(f"/groups/{group_id}"))]
@@ -287,7 +310,7 @@ async def get_group(group_id: int, with_extra: bool = False) -> str:
     return _trim("\n\n".join(out))
 
 
-@mcp.tool()
+@mcp.tool(annotations=_RO)
 async def get_group_students(group_id: int, page: int = 1, per_page: int = 100,
                              student_id: int | None = None) -> str:
     """Guruh talabalari. GET /groups/{groupId}/students"""
@@ -295,19 +318,19 @@ async def get_group_students(group_id: int, page: int = 1, per_page: int = 100,
     return _render(await _rel(f"/groups/{group_id}/students", params))
 
 
-@mcp.tool()
+@mcp.tool(annotations=_RO)
 async def get_group_schedule(group_id: int) -> str:
     """Dars jadvali va davomat sxemasi. GET /schedule-items/{groupId}/group-schema"""
     return _render(await _rel(f"/schedule-items/{group_id}/group-schema"))
 
 
-@mcp.tool()
+@mcp.tool(annotations=_RO)
 async def get_group_homework(group_id: int, page: int = 1, per_page: int = 50) -> str:
     """Guruhga berilgan uy vazifalari. GET /groups/{groupId}/homework"""
     return _render(await _rel(f"/groups/{group_id}/homework", {"page": page, "perPage": per_page}))
 
 
-@mcp.tool()
+@mcp.tool(annotations=_RO)
 async def get_homework_results(homework_id: int, status: int | None = None) -> str:
     """
     Vazifa natijalari (talabalar ro'yxati). status: 1=kutayotgan (tekshirilmagan),
@@ -318,13 +341,13 @@ async def get_homework_results(homework_id: int, status: int | None = None) -> s
                               _clean({"id": homework_id, "status": status})))
 
 
-@mcp.tool()
+@mcp.tool(annotations=_RO)
 async def get_homework_chat(homework_id: int, student_id: int) -> str:
     """Ustoz va talaba yozishmalari (oldingi izohlar). GET /homework/{id}/chats"""
     return _render(await _rel(f"/homework/{homework_id}/chats", {"studentId": student_id}))
 
 
-@mcp.tool()
+@mcp.tool(annotations=_RO)
 async def find_unchecked_homework(group_id: int) -> str:
     """
     Guruhda kamida 1 ta TEKSHIRILMAGAN (waitingHomeworkCount > 0) talabasi bor vazifalarni
@@ -361,38 +384,38 @@ async def find_unchecked_homework(group_id: int) -> str:
     return json.dumps({"groupId": group_id, "totalHomeworks": total, "withUnchecked": found},
                       ensure_ascii=False, indent=2)
 
-@mcp.tool()
+@mcp.tool(annotations=_RO)
 async def get_group_students_count(group_id: int) -> str:
     """Guruhdagi talabalar soni. GET /groups/{id}/students/count"""
     return _render(await _rel(f"/groups/{group_id}/students/count"))
 
 
-@mcp.tool()
+@mcp.tool(annotations=_RO)
 async def get_schedule_items(page: int = 1, per_page: int = 50) -> str:
     """Umumiy dars jadvallari. GET /schedule-items"""
     return _render(await _rel("/schedule-items", {"page": page, "perPage": per_page}))
 
 
-@mcp.tool()
+@mcp.tool(annotations=_RO)
 async def get_student_schedule(schedule_id: int, student_id: int, page: int = 1, per_page: int = 50) -> str:
     """Talabaning dars/davomat sxemasi. GET /schedule-items/{id}/student-schema"""
     return _render(await _rel(f"/schedule-items/{schedule_id}/student-schema",
                               {"studentId": student_id, "page": page, "perPage": per_page}))
 
 
-@mcp.tool()
+@mcp.tool(annotations=_RO)
 async def get_homework_chat_count() -> str:
     """Uy vazifasi chatlaridagi xabarlar soni. GET /homework-chat/count"""
     return _render(await _rel("/homework-chat/count"))
 
 
-@mcp.tool()
+@mcp.tool(annotations=_RO)
 async def get_notifications_count() -> str:
     """O'qilmagan bildirishnomalar soni. GET /notifications/count"""
     return _render(await _rel("/notifications/count"))
 
 
-@mcp.tool()
+@mcp.tool(annotations=_RO)
 async def get_student_submission(homework_id: int, student_id: int, max_chars: int = 20000) -> str:
     """
     Bitta talabaning topshirgan ishini to'liq olib keladi: yozishmalar (talaba xabari, avvalgi
@@ -427,14 +450,7 @@ async def get_student_submission(homework_id: int, student_id: int, max_chars: i
                 else:
                     folder, names = _extract(content, a.get("origName") or key)
                     entry["folder"] = str(folder)
-                    entry["files"] = []
-                    for n in names:
-                        item = {"path": n}
-                        if pathlib.Path(n).suffix.lower() in TEXT_EXT and budget > 0:
-                            txt = (folder / n).read_text(encoding="utf-8", errors="replace")[:min(6000, budget)]
-                            budget -= len(txt)
-                            item["content"] = txt
-                        entry["files"].append(item)
+                    entry["files"], budget = _read_texts(folder, names, budget)
             except Exception as e:  # noqa: BLE001
                 entry["error"] = str(e)
             attachments.append(entry)
