@@ -1,0 +1,567 @@
+"""
+Najot Ta'lim ERP - READ-ONLY MCP server.
+
+Faqat GET so'rovlar va zip ochish. POST/PUT/PATCH/DELETE kodda umuman yo'q.
+Token faqat NAJOT_ACCESS_TOKEN muhit o'zgaruvchisidan olinadi.
+
+O'rnatish:
+    pip install "mcp[cli]" httpx
+Ishga tushirish (test):
+    export NAJOT_ACCESS_TOKEN="<yangi token>"      # Windows: set NAJOT_ACCESS_TOKEN=...
+    python server.py
+"""
+import base64
+import html
+import hmac
+import io
+import json
+import time
+import os
+import pathlib
+import tempfile
+import zipfile
+from datetime import datetime, timezone
+from urllib.parse import parse_qs, parse_qsl, urlparse
+
+import httpx
+from dotenv import load_dotenv
+from mcp.server.fastmcp import FastMCP
+
+# .env server.py bilan bir papkadan o'qiladi (Claude qaysi papkadan ishga tushirmasin)
+load_dotenv(pathlib.Path(__file__).resolve().parent / ".env")
+
+try:
+    import h2  # noqa: F401
+    USE_H2 = True
+except ImportError:
+    USE_H2 = False
+
+BASE_URL = "https://erp.api.najottalim.uz"
+STATE_DIR = pathlib.Path(os.environ.get("STATE_DIR") or pathlib.Path(__file__).resolve().parent / "data")
+TOKEN_FILE = STATE_DIR / "token.txt"
+
+
+def _current_token() -> str:
+    """
+    Ikki manba: admin sahifa orqali saqlangan fayl va NAJOT_ACCESS_TOKEN muhit o'zgaruvchisi.
+    Muddati (exp) keyingisi tanlanadi, shunda eski token yangisini bosib qolmaydi.
+    """
+    cands = []
+    try:
+        cands.append(TOKEN_FILE.read_text(encoding="utf-8").strip())
+    except FileNotFoundError:
+        pass
+    cands.append(os.environ.get("NAJOT_ACCESS_TOKEN", "").strip())
+    cands = [c for c in cands if c]
+    if not cands:
+        return ""
+    return max(cands, key=lambda t: _jwt_exp(t) or 0)
+
+API_PREFIX = os.environ.get("NAJOT_API_PREFIX", "/api/staff").rstrip("/")
+ALLOWED_HOST = "erp.api.najottalim.uz"
+R2_HOST = "pub-7be1d45c4a744f86846c80e90df909eb.r2.dev"  # ommaviy fayl saqlagich (token YUBORILMAYDI)
+MAX_OUTPUT = 20000          # chatga ketadigan matn uzunligi limiti
+MAX_ZIP_BYTES = 50 * 1024 * 1024
+WORKDIR = pathlib.Path(tempfile.gettempdir()) / "najot_unzipped"
+WORKDIR.mkdir(exist_ok=True)
+
+# Transport: "stdio" (Claude Desktop/Code, lokal) yoki "http" (ChatGPT / masofaviy)
+TRANSPORT = os.environ.get("MCP_TRANSPORT", "stdio").lower()
+# HTTP rejimida URL yo'lini maxfiy qilamiz, shunda begona odam endpointni topa olmaydi.
+SECRET = os.environ.get("MCP_SECRET", "")
+ADMIN_KEY = os.environ.get("ADMIN_KEY", "")
+API_KEY = os.environ.get("MCP_API_KEY", "")  # ixtiyoriy: Bearer header yuboradigan mijozlar uchun
+if TRANSPORT == "http" and (len(SECRET) < 16 or len(ADMIN_KEY) < 16):
+    raise SystemExit("HTTP rejimi uchun MCP_SECRET va ADMIN_KEY majburiy (har biri kamida 16 belgi, tasodifiy).")
+
+mcp = FastMCP(
+    "najot-erp-readonly",
+    host="0.0.0.0",
+    port=int(os.environ.get("PORT", "8000")),
+    streamable_http_path=f"/{SECRET}/mcp" if SECRET else "/mcp",
+)
+
+
+def _headers() -> dict:
+    token = _current_token()
+    if not token:
+        raise RuntimeError(
+            "ERP tokeni yo'q yoki eskirgan. Yangi token oling: lokal rejimda NAJOT_ACCESS_TOKEN, "
+            "server rejimida admin sahifa orqali."
+        )
+    return {
+        "accept": "application/json, text/plain, */*",
+        "authorization": f"Bearer {token}",
+        "accept-language": "en-US,en;q=0.9,uz;q=0.8",
+        "user-agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
+        ),
+        "origin": "https://erp.admin.najottalim.uz",
+        "referer": "https://erp.admin.najottalim.uz/",
+    }
+
+
+def _check_path(path: str) -> str:
+    if "://" in path or not path.startswith("/api/") or ".." in path:
+        raise ValueError("Faqat '/api/...' ko'rinishidagi yo'llarga ruxsat bor.")
+    return path
+
+
+def _trim(text: str) -> str:
+    if len(text) > MAX_OUTPUT:
+        return text[:MAX_OUTPUT] + f"\n... [kesildi, jami {len(text)} belgi]"
+    return text
+
+
+async def _get(path: str, params: dict | None = None) -> httpx.Response:
+    async with httpx.AsyncClient(base_url=BASE_URL, timeout=30, follow_redirects=False, http2=USE_H2) as c:
+        return await c.get(_check_path(path), params=params, headers=_headers())
+
+
+def _render(r: httpx.Response) -> str:
+    if r.status_code in (401, 403):
+        return (
+            f"HTTP {r.status_code}: token eskirgan yoki ruxsat yo'q. "
+            "ERP ga qayta login qiling va yangi NAJOT_ACCESS_TOKEN bering."
+        )
+    try:
+        body = json.dumps(r.json(), ensure_ascii=False, indent=2)
+    except Exception:
+        body = r.text
+    return _trim(f"HTTP {r.status_code}\n{body}")
+
+
+@mcp.tool()
+async def whoami() -> str:
+    """Tokenning egasi (o'qituvchi profili). GET /api/staff/profile."""
+    return _render(await _get("/api/staff/profile"))
+
+
+@mcp.tool()
+async def api_get(path: str, query: dict | None = None) -> str:
+    """
+    Faqat GET. path misol: '/api/staff/profile'. query: ixtiyoriy parametrlar.
+    Yangi endpointlarni kashf qilish va guruh/mavzu/vazifalarni o'qish uchun.
+    """
+    return _render(await _get(path, query))
+
+
+MAX_UNZIPPED_BYTES = 100 * 1024 * 1024
+TEXT_EXT = {".py", ".txt", ".md", ".json", ".js", ".ts", ".html", ".css", ".c", ".h", ".cpp",
+            ".java", ".cs", ".go", ".php", ".sql", ".csv", ".xml", ".yml", ".yaml"}
+
+
+def _file_url(u: str) -> str:
+    """ERP fayl kalitlari ('files/xxx.zip') nisbiy keladi: ommaviy saqlagich (r2.dev) ostida turadi."""
+    if u.startswith("http"):
+        return u
+    return f"https://{R2_HOST}/{u.lstrip('/')}"
+
+
+async def _fetch_bytes(url_or_key: str) -> tuple[int, bytes]:
+    url = _file_url(url_or_key)
+    u = urlparse(url)
+    if u.scheme != "https":
+        raise ValueError("Faqat https havolalarga ruxsat bor.")
+    if u.hostname == ALLOWED_HOST:
+        r = await _get(u.path, dict(parse_qsl(u.query)) or None)
+    elif u.hostname == R2_HOST:
+        async with httpx.AsyncClient(timeout=60, follow_redirects=False) as c:
+            r = await c.get(url)  # tokensiz
+    else:
+        raise ValueError("Bu hostga ruxsat yo'q.")
+    return r.status_code, r.content
+
+
+def _extract(content: bytes, name: str) -> tuple[pathlib.Path, list[str]]:
+    out = pathlib.Path(tempfile.mkdtemp(dir=WORKDIR))
+    try:
+        with zipfile.ZipFile(io.BytesIO(content)) as z:
+            infos = z.infolist()
+            if len(infos) > 2000 or sum(i.file_size for i in infos) > MAX_UNZIPPED_BYTES:
+                raise ValueError("Arxiv juda katta yoki fayllari juda ko'p.")
+            for m in infos:
+                target = (out / m.filename).resolve()
+                if not str(target).startswith(str(out.resolve())):
+                    continue  # zip-slip himoyasi
+                if m.is_dir():
+                    target.mkdir(parents=True, exist_ok=True)
+                else:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(z.read(m))
+    except zipfile.BadZipFile:
+        safe = pathlib.Path(name.replace("\\", "/")).name or "file.bin"
+        (out / safe).write_bytes(content)
+    files = sorted(str(p.relative_to(out)).replace("\\", "/") for p in out.rglob("*") if p.is_file())
+    return out, files
+
+
+@mcp.tool()
+async def download_and_unzip(file_url_or_path: str) -> str:
+    """
+    Fayl kaliti ('files/xxx.zip') yoki https havola bo'yicha GET bilan yuklab, zip bo'lsa ochadi.
+    Ruxsat etilgan hostlar: erp.api.najottalim.uz (token bilan) va r2.dev saqlagichi (tokensiz).
+    """
+    status, content = await _fetch_bytes(file_url_or_path)
+    if status != 200:
+        return f"HTTP {status}: fayl yuklanmadi."
+    if len(content) > MAX_ZIP_BYTES:
+        return "Fayl juda katta (50MB dan oshdi)."
+    out, files = _extract(content, file_url_or_path)
+    return _trim(json.dumps({"folder": str(out), "files": files}, ensure_ascii=False, indent=2))
+
+
+@mcp.tool()
+def read_unzipped_file(folder: str, relative_path: str) -> str:
+    """Ochilgan papkadagi matnli (kod) faylni o'qiydi."""
+    base = pathlib.Path(folder).resolve()
+    if not str(base).startswith(str(WORKDIR.resolve())):
+        raise ValueError("Faqat download_and_unzip yaratgan papkalar.")
+    target = (base / relative_path).resolve()
+    if not str(target).startswith(str(base)):
+        raise ValueError("Papkadan tashqariga chiqib bo'lmaydi.")
+    return _trim(target.read_text(encoding="utf-8", errors="replace"))
+
+
+# ---------------------------------------------------------------------------
+# Nomli (hujjatlashtirilgan) toollar. Hammasi faqat GET.
+# Yo'llar API_PREFIX bilan birlashtiriladi (standart: /api/staff).
+# ---------------------------------------------------------------------------
+async def _rel(path: str, params=None) -> httpx.Response:
+    return await _get(f"{API_PREFIX}{path}", params)
+
+
+def _clean(params: dict) -> dict:
+    return {k: v for k, v in params.items() if v is not None}
+
+
+def _items(j):
+    """Javobdan ro'yxatni topishga urinadi (data/items/rows/list)."""
+    if isinstance(j, list):
+        return j
+    if isinstance(j, dict):
+        for k in ("homework", "data", "items", "rows", "results", "list", "content"):
+            v = j.get(k)
+            if isinstance(v, list):
+                return v
+            if isinstance(v, dict):
+                inner = _items(v)
+                if inner:
+                    return inner
+    return []
+
+
+@mcp.tool()
+async def get_profile() -> str:
+    """Tizimga kirgan xodim profili. GET /profile"""
+    return _render(await _rel("/profile"))
+
+
+@mcp.tool()
+async def get_permissions() -> str:
+    """Xodim menyulari va huquqlari. GET /access-control/menus va /permissions"""
+    a = await _rel("/access-control/menus")
+    b = await _rel("/access-control/permissions")
+    return _trim("MENUS:\n" + _render(a) + "\n\nPERMISSIONS:\n" + _render(b))
+
+
+@mcp.tool()
+async def get_groups(page: int = 1, per_page: int = 50,
+                     statuses: list[int] | None = None,
+                     student_control_actions: list[str] | None = None) -> str:
+    """Guruhlar ro'yxati (filtr bilan). GET /groups"""
+    params = _clean({"page": page, "perPage": per_page,
+                     "statuses": statuses,
+                     "studentControlActions": student_control_actions})
+    return _render(await _rel("/groups", params))
+
+
+@mcp.tool()
+async def get_group(group_id: int, with_extra: bool = False) -> str:
+    """Guruh haqida ma'lumot. with_extra=True bo'lsa info, parameters va academics ham."""
+    out = ["DETAILS:\n" + _render(await _rel(f"/groups/{group_id}"))]
+    if with_extra:
+        for sub in ("info", "parameters", "academics"):
+            out.append(f"{sub.upper()}:\n" + _render(await _rel(f"/groups/{group_id}/{sub}")))
+    return _trim("\n\n".join(out))
+
+
+@mcp.tool()
+async def get_group_students(group_id: int, page: int = 1, per_page: int = 100,
+                             student_id: int | None = None) -> str:
+    """Guruh talabalari. GET /groups/{groupId}/students"""
+    params = _clean({"page": page, "perPage": per_page, "id": student_id})
+    return _render(await _rel(f"/groups/{group_id}/students", params))
+
+
+@mcp.tool()
+async def get_group_schedule(group_id: int) -> str:
+    """Dars jadvali va davomat sxemasi. GET /schedule-items/{groupId}/group-schema"""
+    return _render(await _rel(f"/schedule-items/{group_id}/group-schema"))
+
+
+@mcp.tool()
+async def get_group_homework(group_id: int, page: int = 1, per_page: int = 50) -> str:
+    """Guruhga berilgan uy vazifalari. GET /groups/{groupId}/homework"""
+    return _render(await _rel(f"/groups/{group_id}/homework", {"page": page, "perPage": per_page}))
+
+
+@mcp.tool()
+async def get_homework_results(homework_id: int, status: int | None = None) -> str:
+    """
+    Vazifa natijalari (talabalar ro'yxati). status: 1=kutayotgan (tekshirilmagan),
+    2=qaytarilgan, 3=qabul qilingan, 5=bajarmagan.
+    GET /homework/{homeworkId}/results
+    """
+    return _render(await _rel(f"/homework/{homework_id}/results",
+                              _clean({"id": homework_id, "status": status})))
+
+
+@mcp.tool()
+async def get_homework_chat(homework_id: int, student_id: int) -> str:
+    """Ustoz va talaba yozishmalari (oldingi izohlar). GET /homework/{id}/chats"""
+    return _render(await _rel(f"/homework/{homework_id}/chats", {"studentId": student_id}))
+
+
+@mcp.tool()
+async def find_unchecked_homework(group_id: int) -> str:
+    """
+    Guruhda kamida 1 ta TEKSHIRILMAGAN (waitingHomeworkCount > 0) talabasi bor vazifalarni
+    qaytaradi: dars nomi, sanasi, muddati, nechta talaba kutayotgani va topshiriq havolalari.
+    """
+    import re
+    found, page, total = [], 1, None
+    while True:
+        r = await _rel(f"/groups/{group_id}/homework", {"page": page, "perPage": 50})
+        if r.status_code != 200:
+            return _render(r)
+        data = (r.json() or {}).get("data") or {}
+        items = data.get("homework") or []
+        total = data.get("total", len(items))
+        for hw in items:
+            waiting = hw.get("waitingHomeworkCount") or 0
+            if waiting > 0:
+                lesson = hw.get("lesson") or {}
+                desc = (hw.get("homeworkInfo") or {}).get("desc") or ""
+                found.append({
+                    "homeworkId": hw.get("id"),
+                    "lessonId": lesson.get("id"),
+                    "lesson": lesson.get("name"),
+                    "lessonDate": lesson.get("date"),
+                    "deadline": hw.get("deadline"),
+                    "waitingCount": waiting,
+                    "studentsCount": hw.get("studentsCount"),
+                    "acceptedCount": hw.get("acceptedHomeworkCount"),
+                    "taskLinks": re.findall(r'href="([^"]+)"', desc),
+                })
+        if not items or page * 50 >= total:
+            break
+        page += 1
+    return json.dumps({"groupId": group_id, "totalHomeworks": total, "withUnchecked": found},
+                      ensure_ascii=False, indent=2)
+
+@mcp.tool()
+async def get_group_students_count(group_id: int) -> str:
+    """Guruhdagi talabalar soni. GET /groups/{id}/students/count"""
+    return _render(await _rel(f"/groups/{group_id}/students/count"))
+
+
+@mcp.tool()
+async def get_schedule_items(page: int = 1, per_page: int = 50) -> str:
+    """Umumiy dars jadvallari. GET /schedule-items"""
+    return _render(await _rel("/schedule-items", {"page": page, "perPage": per_page}))
+
+
+@mcp.tool()
+async def get_student_schedule(schedule_id: int, student_id: int, page: int = 1, per_page: int = 50) -> str:
+    """Talabaning dars/davomat sxemasi. GET /schedule-items/{id}/student-schema"""
+    return _render(await _rel(f"/schedule-items/{schedule_id}/student-schema",
+                              {"studentId": student_id, "page": page, "perPage": per_page}))
+
+
+@mcp.tool()
+async def get_homework_chat_count() -> str:
+    """Uy vazifasi chatlaridagi xabarlar soni. GET /homework-chat/count"""
+    return _render(await _rel("/homework-chat/count"))
+
+
+@mcp.tool()
+async def get_notifications_count() -> str:
+    """O'qilmagan bildirishnomalar soni. GET /notifications/count"""
+    return _render(await _rel("/notifications/count"))
+
+
+@mcp.tool()
+async def get_student_submission(homework_id: int, student_id: int, max_chars: int = 20000) -> str:
+    """
+    Bitta talabaning topshirgan ishini to'liq olib keladi: yozishmalar (talaba xabari, avvalgi
+    izohlar) + talaba yuborgan arxiv/fayllarni yuklab ochadi va matnli/kod fayllarini o'qib beradi.
+    Talaba faqat ID bilan ko'rsatiladi. Faqat GET.
+    """
+    r = await _rel(f"/homework/{homework_id}/chats", {"studentId": student_id})
+    if r.status_code != 200:
+        return _render(r)
+    data = (r.json() or {}).get("data") or {}
+    messages, attachments, budget = [], [], max_chars
+    for c in data.get("homeworkChats") or []:
+        sender = c.get("sender") or {}
+        is_student = sender.get("userType") == 2
+        messages.append({
+            "from": "student" if is_student else "teacher_or_other",
+            "message": c.get("message"),
+            "status": c.get("status"),
+            "createdAt": c.get("createdAt"),
+        })
+        if not is_student:
+            continue
+        for a in c.get("attachments") or []:
+            key = a.get("url") or a.get("key")
+            entry = {"name": a.get("origName"), "size": a.get("size")}
+            try:
+                status, content = await _fetch_bytes(key)
+                if status != 200:
+                    entry["error"] = f"HTTP {status}"
+                elif len(content) > MAX_ZIP_BYTES:
+                    entry["error"] = "fayl juda katta"
+                else:
+                    folder, names = _extract(content, a.get("origName") or key)
+                    entry["folder"] = str(folder)
+                    entry["files"] = []
+                    for n in names:
+                        item = {"path": n}
+                        if pathlib.Path(n).suffix.lower() in TEXT_EXT and budget > 0:
+                            txt = (folder / n).read_text(encoding="utf-8", errors="replace")[:min(6000, budget)]
+                            budget -= len(txt)
+                            item["content"] = txt
+                        entry["files"].append(item)
+            except Exception as e:  # noqa: BLE001
+                entry["error"] = str(e)
+            attachments.append(entry)
+    return _trim(json.dumps({
+        "lesson": (data.get("lesson") or {}).get("name"),
+        "homeworkDescriptionHtml": (data.get("homeworkInfo") or {}).get("desc"),
+        "messages": messages,
+        "attachments": attachments,
+    }, ensure_ascii=False, indent=2))
+
+
+# ---------------------------------------------------------------------------
+# HTTP (server) rejimi: admin sahifa, himoya qatlami, ishga tushirish
+# ---------------------------------------------------------------------------
+_FAILS: dict[str, list[float]] = {}
+
+
+def _locked(ip: str) -> bool:
+    now = time.time()
+    recent = [t for t in _FAILS.get(ip, []) if now - t < 900]
+    _FAILS[ip] = recent
+    return len(recent) >= 5  # 15 daqiqada 5 ta noto'g'ri urinishdan keyin qulf
+
+
+def _jwt_exp(tok: str) -> int | None:
+    try:
+        payload = tok.split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        return int(json.loads(base64.urlsafe_b64decode(payload))["exp"])
+    except Exception:  # noqa: BLE001
+        return None
+
+
+_FORM = """<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Najot MCP admin</title>
+<body style="font-family:system-ui;max-width:640px;margin:40px auto;padding:0 16px">
+<h2>ERP tokenini yangilash</h2>
+<p>Token ~24 soatda eskiradi. ERP ga kiring, F12 &rarr; Network &rarr; so'rov &rarr; <code>authorization</code> dagi
+<b>Bearer</b>dan keyingi matnni joylang.</p>
+<form method="post">
+<p><label>Admin kaliti<br><input type="password" name="admin_key" style="width:100%" required></label></p>
+<p><label>ERP access token<br><textarea name="token" rows="6" style="width:100%" required></textarea></label></p>
+<button type="submit">Saqlash va tekshirish</button></form>
+<p>@@MSG@@</p></body>"""
+
+
+def _page(msg: str = "") -> str:
+    return _FORM.replace("@@MSG@@", msg)
+
+
+if TRANSPORT == "http":
+    from starlette.requests import Request
+    from starlette.responses import HTMLResponse, PlainTextResponse
+
+    @mcp.custom_route("/healthz", methods=["GET"])
+    async def healthz(request: Request):
+        return PlainTextResponse("ok")
+
+    @mcp.custom_route(f"/{SECRET}/admin", methods=["GET", "POST"])
+    async def admin(request: Request):
+        if request.method == "GET":
+            return HTMLResponse(_page(), headers={"Cache-Control": "no-store"})
+        ip = request.client.host if request.client else "?"
+        if _locked(ip):
+            return HTMLResponse(_page("Juda ko'p urinish. 15 daqiqadan keyin qayta urinib ko'ring."), 429)
+        form = parse_qs((await request.body()).decode("utf-8", "replace"))
+        key = (form.get("admin_key") or [""])[0]
+        if not hmac.compare_digest(key.encode(), ADMIN_KEY.encode()):
+            _FAILS.setdefault(ip, []).append(time.time())
+            return HTMLResponse(_page("Admin kaliti noto'g'ri."), 403)
+        token = (form.get("token") or [""])[0].strip()
+        if token.lower().startswith("bearer "):
+            token = token[7:].strip()
+        if token.count(".") != 2 or len(token) < 100:
+            return HTMLResponse(_page("Bu JWT token ko'rinishida emas."), 400)
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        TOKEN_FILE.write_text(token, encoding="utf-8")
+        try:
+            os.chmod(TOKEN_FILE, 0o600)
+        except OSError:
+            pass
+        exp = _jwt_exp(token)
+        exp_txt = datetime.fromtimestamp(exp, timezone.utc).strftime("%Y-%m-%d %H:%M UTC") if exp else "noma'lum"
+        try:
+            r = await _get(f"{API_PREFIX}/profile")
+            check = "ERP tekshiruvi: OK" if r.status_code == 200 else f"ERP tekshiruvi: HTTP {r.status_code}"
+        except Exception as e:  # noqa: BLE001
+            check = f"ERP ga ulanib bo'lmadi: {type(e).__name__}"
+        return HTMLResponse(_page(html.escape(f"Saqlandi. Token muddati: {exp_txt}. {check}")),
+                            headers={"Cache-Control": "no-store"})
+
+
+class Guard:
+    """Maxfiy yo'l (/<MCP_SECRET>/...) va /healthz dan boshqa hamma narsaga 404 beradi."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def _reply(self, send, status: int, body: bytes):
+        await send({"type": "http.response.start", "status": status,
+                    "headers": [(b"content-type", b"text/plain; charset=utf-8")]})
+        await send({"type": "http.response.body", "body": body})
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "lifespan":
+            return await self.app(scope, receive, send)
+        if scope["type"] != "http":
+            return
+        path = scope["path"]
+        seg = path.split("/")[1] if path.startswith("/") and len(path.split("/")) > 1 else ""
+        if path == "/healthz":
+            return await self.app(scope, receive, send)
+        if not hmac.compare_digest(seg.encode(), SECRET.encode()):
+            return await self._reply(send, 404, b"Not found")
+        if API_KEY and path.startswith(f"/{SECRET}/mcp"):
+            auth = dict(scope["headers"]).get(b"authorization", b"").decode()
+            if not hmac.compare_digest(auth.encode(), f"Bearer {API_KEY}".encode()):
+                return await self._reply(send, 401, b"Unauthorized")
+        return await self.app(scope, receive, send)
+
+
+if __name__ == "__main__":
+    if TRANSPORT == "http":
+        import uvicorn
+        # access_log o'chirilgan: maxfiy yo'l loglarga tushmasin
+        uvicorn.run(Guard(mcp.streamable_http_app()), host="0.0.0.0",
+                    port=int(os.environ.get("PORT", "8000")),
+                    proxy_headers=True, forwarded_allow_ips="*", access_log=False)
+    else:
+        mcp.run()

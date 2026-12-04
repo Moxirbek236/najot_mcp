@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: najot-mcp
+    runtime: docker
+    plan: free
+    region: frankfurt
+    healthCheckPath: /healthz
+    autoDeployTrigger: "off"
+    envVars:
+      - key: MCP_SECRET        # o'zingiz yarating (token_urlsafe), '/' va '+' bo'lmasligi uchun
+        sync: false
+      - key: ADMIN_KEY
+        sync: false
+      - key: NAJOT_ACCESS_TOKEN
+        sync: false
+      - key: NAJOT_API_PREFIX
+        value: /api/staff

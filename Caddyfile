@@ -1,0 +1,10 @@
+{$DOMAIN} {
+    # SSE (streaming) uchun buferlashni o'chiramiz
+    reverse_proxy najot:8000 {
+        flush_interval -1
+    }
+    # maxfiy yo'l loglarga yozilmasin
+    log {
+        output discard
+    }
+}
