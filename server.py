@@ -21,10 +21,13 @@ import os
 import pathlib
 import tempfile
 import zipfile
+import re
 from datetime import datetime, timezone
 from urllib.parse import parse_qs, parse_qsl, urlparse
 
 import httpx
+import py7zr
+import rarfile
 from dotenv import load_dotenv
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ImageContent, TextContent, ToolAnnotations
@@ -186,26 +189,79 @@ async def _fetch_bytes(url_or_key: str) -> tuple[int, bytes]:
     return r.status_code, r.content
 
 
+def _safe_archive_target(out: pathlib.Path, member_name: str) -> pathlib.Path | None:
+    """Arxiv ichidagi yo'lni tekshiradi; absolute path, drive va .. taqiqlanadi."""
+    normalized = member_name.replace("\\\\", "/")
+    if not normalized or normalized.startswith("/") or re.match(r"^[A-Za-z]:", normalized):
+        return None
+    parts = pathlib.PurePosixPath(normalized).parts
+    if any(part in ("..", "") for part in parts):
+        return None
+    target = (out / pathlib.Path(*parts)).resolve()
+    return target if target.is_relative_to(out.resolve()) else None
+
+
 def _extract(content: bytes, name: str) -> tuple[pathlib.Path, list[str]]:
     out = pathlib.Path(tempfile.mkdtemp(dir=WORKDIR))
+    lower_name = (name or "").lower()
     try:
-        with zipfile.ZipFile(io.BytesIO(content)) as z:
-            infos = z.infolist()
-            if len(infos) > 2000 or sum(i.file_size for i in infos) > MAX_UNZIPPED_BYTES:
-                raise ValueError("Arxiv juda katta yoki fayllari juda ko'p.")
-            for m in infos:
-                target = (out / m.filename).resolve()
-                if not target.is_relative_to(out.resolve()):
-                    continue  # zip-slip himoyasi
-                if m.is_dir():
-                    target.mkdir(parents=True, exist_ok=True)
-                else:
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    target.write_bytes(z.read(m))
-    except zipfile.BadZipFile:
-        safe = pathlib.Path(name.replace("\\", "/")).name or "file.bin"
-        (out / safe).write_bytes(content)
-    files = sorted(str(p.relative_to(out)).replace("\\", "/") for p in out.rglob("*") if p.is_file())
+        if lower_name.endswith(".7z") or content.startswith(b"7z\\xbc\\xaf\\x27\\x1c"):
+            with py7zr.SevenZipFile(io.BytesIO(content), mode="r") as archive:
+                infos = archive.list()
+                if len(infos) > 2000 or sum(int(getattr(i, "uncompressed", 0) or 0) for i in infos) > MAX_UNZIPPED_BYTES:
+                    raise ValueError("Arxiv juda katta yoki fayllari juda ko'p.")
+                for info in infos:
+                    if getattr(info, "is_symlink", False):
+                        raise ValueError("Arxiv ichidagi symlink fayllar qabul qilinmaydi.")
+                    if _safe_archive_target(out, info.filename) is None:
+                        raise ValueError("Arxiv ichida xavfli fayl yo'li aniqlandi.")
+                archive.extractall(path=out)
+        elif lower_name.endswith(".rar") or content.startswith(b"Rar!"):
+            with tempfile.NamedTemporaryFile(suffix=".rar", delete=False) as tmp:
+                tmp.write(content)
+                archive_path = pathlib.Path(tmp.name)
+            try:
+                with rarfile.RarFile(str(archive_path)) as archive:
+                    infos = archive.infolist()
+                    if len(infos) > 2000 or sum(int(i.file_size or 0) for i in infos) > MAX_UNZIPPED_BYTES:
+                        raise ValueError("Arxiv juda katta yoki fayllari juda ko'p.")
+                    for info in infos:
+                        target = _safe_archive_target(out, info.filename)
+                        if target is None:
+                            raise ValueError("Arxiv ichida xavfli fayl yo'li aniqlandi.")
+                        if info.is_symlink():
+                            raise ValueError("Arxiv ichidagi symlink fayllar qabul qilinmaydi.")
+                        if info.is_dir():
+                            target.mkdir(parents=True, exist_ok=True)
+                        else:
+                            target.parent.mkdir(parents=True, exist_ok=True)
+                            target.write_bytes(archive.read(info))
+            finally:
+                archive_path.unlink(missing_ok=True)
+        else:
+            try:
+                with zipfile.ZipFile(io.BytesIO(content)) as archive:
+                    infos = archive.infolist()
+                    if len(infos) > 2000 or sum(i.file_size for i in infos) > MAX_UNZIPPED_BYTES:
+                        raise ValueError("Arxiv juda katta yoki fayllari juda ko'p.")
+                    for info in infos:
+                        target = _safe_archive_target(out, info.filename)
+                        if target is None:
+                            continue
+                        if info.is_dir():
+                            target.mkdir(parents=True, exist_ok=True)
+                        else:
+                            target.parent.mkdir(parents=True, exist_ok=True)
+                            target.write_bytes(archive.read(info))
+            except zipfile.BadZipFile:
+                safe = pathlib.Path(name.replace("\\\\", "/")).name or "file.bin"
+                (out / safe).write_bytes(content)
+    except (py7zr.exceptions.ArchiveError, rarfile.Error) as exc:
+        raise ValueError(f"Arxivni ochib bo'lmadi: {exc}") from exc
+    files = sorted(str(p.relative_to(out)).replace("\\\\", "/") for p in out.rglob("*") if p.is_file())
+    total_size = sum(p.stat().st_size for p in out.rglob("*") if p.is_file())
+    if len(files) > 2000 or total_size > MAX_UNZIPPED_BYTES:
+        raise ValueError("Ochilgan arxiv juda katta yoki fayllari juda ko'p.")
     return out, files
 
 
