@@ -1,8 +1,9 @@
 """
-Najot Ta'lim ERP - READ-ONLY MCP server.
+Najot Ta'lim ERP MCP server.
 
-Faqat GET so'rovlar va zip ochish. POST/PUT/PATCH/DELETE kodda umuman yo'q.
-Token faqat NAJOT_ACCESS_TOKEN muhit o'zgaruvchisidan olinadi.
+Asosiy imkoniyatlar GET orqali o'qish; alohida submit_homework_review tooli
+faqat o'qituvchi aniq tasdiqlagandan keyin izoh/bahoni POST qiladi.
+Token faqat NAJOT_ACCESS_TOKEN yoki himoyalangan admin token faylidan olinadi.
 
 O'rnatish:
     pip install "mcp[cli]" httpx
@@ -122,6 +123,12 @@ def _trim(text: str) -> str:
 async def _get(path: str, params: dict | None = None) -> httpx.Response:
     async with httpx.AsyncClient(base_url=BASE_URL, timeout=30, follow_redirects=False, http2=USE_H2) as c:
         return await c.get(_check_path(path), params=params, headers=_headers())
+
+
+async def _post(path: str, payload: dict) -> httpx.Response:
+    """Faqat aniq belgilangan ERP endpointlariga JSON POST yuborish uchun."""
+    async with httpx.AsyncClient(base_url=BASE_URL, timeout=30, follow_redirects=False, http2=USE_H2) as c:
+        return await c.post(_check_path(path), json=payload, headers=_headers())
 
 
 def _render(r: httpx.Response) -> str:
@@ -348,6 +355,66 @@ async def get_homework_chat(homework_id: int, student_id: int) -> str:
     return _render(await _rel(f"/homework/{homework_id}/chats", {"studentId": student_id}))
 
 
+
+@mcp.tool(annotations=ToolAnnotations(
+    readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True
+))
+async def submit_homework_review(
+    homework_chat_id: int,
+    message: str,
+    score: float,
+    allow_resubmission: bool = False,
+    attachments: list[dict] | None = None,
+) -> str:
+    """
+    ERP'ga izoh va baho yuboradi: POST /api/staff/homework-chat/check.
+
+    FAQAT o'qituvchi aynan shu o'quvchi uchun yakuniy izoh va ballni aniq
+    tasdiqlagandan keyin chaqiring. "Tekshir", "ko'rib chiq", "izohni tayyorla"
+    yuborishga ruxsat emas. O'qituvchi nusxalab tekshirgan/tahrirlagan izohni
+    qayta yuborib, "tasdiqlayman, yubor" deganidan keyingina ishlating.
+    Bir tasdiq faqat bitta o'quvchi uchun amal qiladi.
+
+    homework_chat_id = homework chat ID; message = tasdiqlangan izoh;
+    score = bonus qo'shilgan yakuniy jami ball; allow_resubmission = qayta topshirish;
+    attachments = ixtiyoriy fayl obyektlari ro'yxati.
+    """
+    if not isinstance(homework_chat_id, int) or homework_chat_id <= 0:
+        raise ValueError("homework_chat_id musbat integer bo'lishi kerak.")
+    if not isinstance(message, str) or not message.strip():
+        raise ValueError("Izoh bo'sh bo'lmasligi kerak.")
+    if isinstance(score, bool) or not isinstance(score, (int, float)) or score < 0:
+        raise ValueError("score manfiy bo'lmagan son bo'lishi kerak.")
+    if not isinstance(allow_resubmission, bool):
+        raise ValueError("allow_resubmission boolean bo'lishi kerak.")
+    if attachments is None:
+        attachments = []
+    if not isinstance(attachments, list):
+        raise ValueError("attachments ro'yxat bo'lishi kerak.")
+
+    payload = {
+        "homeworkChatId": homework_chat_id,
+        "message": message.strip(),
+        "attachments": attachments,
+        "allowResubmission": allow_resubmission,
+        "score": score,
+    }
+    response = await _post(f"{API_PREFIX}/homework-chat/check", payload)
+    try:
+        result = response.json()
+    except Exception:
+        result = {"raw": response.text}
+    if response.status_code not in (200, 201) or not isinstance(result, dict) or result.get("success") is not True:
+        return json.dumps({"success": False, "httpStatus": response.status_code, "response": result},
+                          ensure_ascii=False, indent=2)
+    return json.dumps({
+        "success": True,
+        "httpStatus": response.status_code,
+        "message": "Izoh va ball ERP'ga yuborildi.",
+        "data": result.get("data"),
+    }, ensure_ascii=False, indent=2)
+
+
 @mcp.tool(annotations=_RO)
 async def find_unchecked_homework(group_id: int) -> str:
     """
@@ -369,21 +436,35 @@ async def find_unchecked_homework(group_id: int) -> str:
         items = data.get("homework") or []
         total = data.get("total", len(items))
         for hw in items:
-            waiting = hw.get("waitingHomeworkCount") or 0
-            if waiting > 0:
-                lesson = hw.get("lesson") or {}
-                desc = (hw.get("homeworkInfo") or {}).get("desc") or ""
-                found.append({
-                    "homeworkId": hw.get("id"),
-                    "lessonId": lesson.get("id"),
-                    "lesson": lesson.get("name"),
-                    "lessonDate": lesson.get("date"),
-                    "deadline": hw.get("deadline"),
-                    "waitingCount": waiting,
-                    "studentsCount": hw.get("studentsCount"),
-                    "acceptedCount": hw.get("acceptedHomeworkCount"),
-                    "taskLinks": re.findall(r'href="([^"]+)"', desc),
-                })
+            lesson = hw.get("lesson") or {}
+            desc = (hw.get("homeworkInfo") or {}).get("desc") or ""
+            homework_id = hw.get("id")
+            # Status 1 = kutayotgan, status 2 = qayta topshirilgan/qaytarilgan.
+            # Ikkalasini ham so'raymiz: waitingHomeworkCount nol bo'lsa ham resubmission bo'lishi mumkin.
+            status_results = {}
+            for status_code, status_name in ((1, "waiting"), (2, "resubmitted")):
+                rr = await _rel(f"/homework/{homework_id}/results",
+                                _clean({"id": homework_id, "status": status_code}))
+                if rr.status_code == 200:
+                    try:
+                        status_results[status_name] = rr.json()
+                    except Exception:
+                        status_results[status_name] = {"raw": rr.text}
+                else:
+                    status_results[status_name] = {"httpStatus": rr.status_code, "error": rr.text[:1000]}
+            found.append({
+                "homeworkId": homework_id,
+                "lessonId": lesson.get("id"),
+                "lesson": lesson.get("name"),
+                "lessonDate": lesson.get("date"),
+                "deadline": hw.get("deadline"),
+                "waitingCount": hw.get("waitingHomeworkCount") or 0,
+                "resubmissionCount": hw.get("resubmittedHomeworkCount") or hw.get("returnedHomeworkCount") or 0,
+                "studentsCount": hw.get("studentsCount"),
+                "acceptedCount": hw.get("acceptedHomeworkCount"),
+                "taskLinks": re.findall(r'href="([^"]+)"', desc),
+                "studentResults": status_results,
+            })
         if not items or page * 50 >= total:
             break
         page += 1
