@@ -8,7 +8,8 @@ Whenever the teacher asks to check homework, follow this workflow every time:
    Never restrict the queue to waiting items only. Process waiting work first, then returned/resubmitted work.
 2. Identify the exact assignment, lesson topic and only concepts already taught. Retrieve each student's submission individually and inspect files and prior chat.
    - Verify the actual assignment requirements against the ERP homework description and linked Notion page.
-   - If an ERP Notion link is inaccessible, search the connected Notion workspace for the exact assignment. Do not substitute a similarly titled page unless its content matches.
+   - If direct Notion fetch fails or returns object_not_found, use the Najot MCP `screenshot_notion_page` tool with the exact ERP-provided Notion URL to render and inspect the page. Do not replace it with a similarly titled page just because the direct fetch failed.
+   - If the screenshot tool is not exposed/available in the connected MCP tools, report that limitation and pause; do not guess task requirements or grade from a similar page.
    - If the submitted work, ERP lesson title/description, and available Notion assignment materially conflict, pause that student's grading and ask the teacher to clarify. Do not guess task requirements or assign a score/comment on an uncertain basis.
 3. Work one student at a time. Do not batch-grade. Do not move to the next student until the teacher has reviewed the current student's comment and score.
 4. Show a table with columns:
