@@ -26,7 +26,8 @@ from urllib.parse import parse_qs, parse_qsl, urlparse
 import httpx
 from dotenv import load_dotenv
 from mcp.server.fastmcp import FastMCP
-from mcp.types import ToolAnnotations
+from mcp.types import Image, TextContent, ToolAnnotations
+from playwright.async_api import async_playwright
 
 # .env server.py bilan bir papkadan o'qiladi (Claude qaysi papkadan ishga tushirmasin)
 load_dotenv(pathlib.Path(__file__).resolve().parent / ".env")
@@ -187,7 +188,7 @@ def _extract(content: bytes, name: str) -> tuple[pathlib.Path, list[str]]:
                 raise ValueError("Arxiv juda katta yoki fayllari juda ko'p.")
             for m in infos:
                 target = (out / m.filename).resolve()
-                if not str(target).startswith(str(out.resolve())):
+                if not target.is_relative_to(out.resolve()):
                     continue  # zip-slip himoyasi
                 if m.is_dir():
                     target.mkdir(parents=True, exist_ok=True)
@@ -239,10 +240,10 @@ async def download_and_unzip(file_url_or_path: str, max_chars: int = 20000) -> s
 def read_unzipped_file(folder: str, relative_path: str) -> str:
     """Ochilgan papkadagi matnli (kod) faylni o'qiydi."""
     base = pathlib.Path(folder).resolve()
-    if not str(base).startswith(str(WORKDIR.resolve())):
+    if not base.is_relative_to(WORKDIR.resolve()):
         raise ValueError("Faqat download_and_unzip yaratgan papkalar.")
     target = (base / relative_path).resolve()
-    if not str(target).startswith(str(base)):
+    if not target.is_relative_to(base):
         raise ValueError("Papkadan tashqariga chiqib bo'lmaydi.")
     return _trim(target.read_text(encoding="utf-8", errors="replace"))
 
@@ -352,6 +353,11 @@ async def find_unchecked_homework(group_id: int) -> str:
     """
     Guruhda kamida 1 ta TEKSHIRILMAGAN (waitingHomeworkCount > 0) talabasi bor vazifalarni
     qaytaradi: dars nomi, sanasi, muddati, nechta talaba kutayotgani va topshiriq havolalari.
+
+    AI tekshiruv protokoli: natijalarni bittalab ko'rib chiqing. Har bir talabaning ishini
+    alohida tahlil qiling; bir nechta talaba uchun umumiy xulosa yozmang. Bir talabaning
+    tahlilini ustozga ko'rsatib, ustoz izoh va ballni belgilamaguncha keyingi talabaga o'tmang.
+    ERP ga izoh yoki baho yozmang.
     """
     import re
     found, page, total = [], 1, None
@@ -421,6 +427,13 @@ async def get_student_submission(homework_id: int, student_id: int, max_chars: i
     Bitta talabaning topshirgan ishini to'liq olib keladi: yozishmalar (talaba xabari, avvalgi
     izohlar) + talaba yuborgan arxiv/fayllarni yuklab ochadi va matnli/kod fayllarini o'qib beradi.
     Talaba faqat ID bilan ko'rsatiladi. Faqat GET.
+
+    AI tekshiruv tartibi: avval faqat shu talabaning topshirig'ini va darsda o'tilgan
+    mavzularni solishtirib tahlil qiling. Aniq xato bo'lsa, qaysi masalada va nima sababdan
+    ekanini tushuntiring; mayda uslubiy farqlar yoki hali o'tilmagan mavzularni xato demang.
+    To'g'ri yechim nimani bajarishi kerakligini ayting. O'zingiz yakuniy ball yoki talaba
+    izohini belgilamang: tahlilni ustozga ko'rsating va ustoz izoh hamda ballni berguncha
+    kuting. Ustoz javobidan keyingina navbatdagi talabani tekshiring. ERP ga hech narsa yozmang.
     """
     r = await _rel(f"/homework/{homework_id}/chats", {"studentId": student_id})
     if r.status_code != 200:
@@ -460,6 +473,93 @@ async def get_student_submission(homework_id: int, student_id: int, max_chars: i
         "messages": messages,
         "attachments": attachments,
     }, ensure_ascii=False, indent=2))
+
+
+@mcp.tool(annotations=_RO)
+async def screenshot_notion_page(notion_url: str, full_page: bool = True, wait_ms: int = 1800):
+    """
+    Ommaga ochiq Notion sahifasini Chromium brauzerida ochib screenshot qaytaradi.
+    Faqat HTTPS notion.so / notion.site va ularning subdomainlariga ruxsat beriladi.
+    Login talab qiladigan sahifalarni chetlab o'tmaydi; login yoki ruxsat sahifasi chiqsa,
+    o'sha holatning screenshotini qaytaradi. Begona hostga yo'naltirishlar bloklanadi.
+    """
+    parsed = urlparse(notion_url)
+    host = (parsed.hostname or "").lower()
+    allowed = host == "notion.so" or host.endswith(".notion.so") or host == "notion.site" or host.endswith(".notion.site")
+    try:
+        port = parsed.port
+    except ValueError:
+        port = -1
+    if parsed.scheme != "https" or not allowed or parsed.username or parsed.password or port not in (None, 443):
+        raise ValueError("Faqat HTTPS orqali ochiladigan public notion.so yoki notion.site havolalari qabul qilinadi.")
+
+    wait_ms = max(0, min(int(wait_ms), 5000))
+    async with async_playwright() as p:
+        launch_options = {"headless": True}
+        executable = os.environ.get("PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH")
+        if executable:
+            launch_options["executable_path"] = executable
+        browser = await p.chromium.launch(**launch_options)
+        try:
+            context = await browser.new_context(
+                viewport={"width": 1440, "height": 1000},
+                device_scale_factor=1,
+            )
+            page = await context.new_page()
+
+            async def guard_navigation(route):
+                request_url = urlparse(route.request.url)
+                request_host = (request_url.hostname or "").lower()
+                request_allowed = (
+                    request_host == "notion.so" or request_host.endswith(".notion.so")
+                    or request_host == "notion.site" or request_host.endswith(".notion.site")
+                )
+                if route.request.is_navigation_request() and (request_url.scheme != "https" or not request_allowed):
+                    await route.abort()
+                else:
+                    await route.continue_()
+
+            await page.route("**/*", guard_navigation)
+            try:
+                await page.goto(notion_url, wait_until="domcontentloaded", timeout=30000)
+                if wait_ms:
+                    await page.wait_for_timeout(wait_ms)
+                # Notion interstitial bo'lsa, faqat aniq Notion manziliga olib boruvchi
+                # ko'rinadigan havolani bosamiz; umumiy yoki noma'lum tugmalar bosilmaydi.
+                for link in await page.locator("a:visible").all():
+                    try:
+                        href = await link.get_attribute("href")
+                        label = (await link.inner_text()).strip().lower()
+                        target = urlparse(href or "")
+                        target_host = (target.hostname or "").lower()
+                        target_allowed = (
+                            target.scheme == "https" and (
+                                target_host == "notion.so" or target_host.endswith(".notion.so")
+                                or target_host == "notion.site" or target_host.endswith(".notion.site")
+                            )
+                        )
+                        if target_allowed and label in {"continue to notion", "visit notion page", "open notion page"}:
+                            await link.click(timeout=1500)
+                            await page.wait_for_load_state("domcontentloaded", timeout=10000)
+                            break
+                    except Exception:
+                        continue
+            except Exception as exc:
+                # Navigation errors can still leave a useful browser error/interstitial page.
+                navigation_error = f"{type(exc).__name__}: {exc}"
+            else:
+                navigation_error = None
+
+            screenshot = await page.screenshot(full_page=bool(full_page), type="png")
+            note = "Public Notion sahifasi screenshoti."
+            if navigation_error:
+                note += f" Sahifani ochishda xabar: {navigation_error}"
+            return [
+                TextContent(type="text", text=note),
+                Image(data=screenshot, mimeType="image/png"),
+            ]
+        finally:
+            await browser.close()
 
 
 # ---------------------------------------------------------------------------
