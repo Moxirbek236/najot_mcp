@@ -191,7 +191,7 @@ async def _fetch_bytes(url_or_key: str) -> tuple[int, bytes]:
 
 def _safe_archive_target(out: pathlib.Path, member_name: str) -> pathlib.Path | None:
     """Arxiv ichidagi yo'lni tekshiradi; absolute path, drive va .. taqiqlanadi."""
-    normalized = member_name.replace("\\\\", "/")
+    normalized = member_name.replace("\\", "/")
     if not normalized or normalized.startswith("/") or re.match(r"^[A-Za-z]:", normalized):
         return None
     parts = pathlib.PurePosixPath(normalized).parts
@@ -205,7 +205,7 @@ def _extract(content: bytes, name: str) -> tuple[pathlib.Path, list[str]]:
     out = pathlib.Path(tempfile.mkdtemp(dir=WORKDIR))
     lower_name = (name or "").lower()
     try:
-        if lower_name.endswith(".7z") or content.startswith(b"7z\\xbc\\xaf\\x27\\x1c"):
+        if lower_name.endswith(".7z") :
             with py7zr.SevenZipFile(io.BytesIO(content), mode="r") as archive:
                 infos = archive.list()
                 if len(infos) > 2000 or sum(int(getattr(i, "uncompressed", 0) or 0) for i in infos) > MAX_UNZIPPED_BYTES:
@@ -254,11 +254,11 @@ def _extract(content: bytes, name: str) -> tuple[pathlib.Path, list[str]]:
                             target.parent.mkdir(parents=True, exist_ok=True)
                             target.write_bytes(archive.read(info))
             except zipfile.BadZipFile:
-                safe = pathlib.Path(name.replace("\\\\", "/")).name or "file.bin"
+                safe = pathlib.Path(name.replace("\\", "/")).name or "file.bin"
                 (out / safe).write_bytes(content)
     except (py7zr.exceptions.ArchiveError, rarfile.Error) as exc:
         raise ValueError(f"Arxivni ochib bo'lmadi: {exc}") from exc
-    files = sorted(str(p.relative_to(out)).replace("\\\\", "/") for p in out.rglob("*") if p.is_file())
+    files = sorted(str(p.relative_to(out)).replace("\\", "/") for p in out.rglob("*") if p.is_file())
     total_size = sum(p.stat().st_size for p in out.rglob("*") if p.is_file())
     if len(files) > 2000 or total_size > MAX_UNZIPPED_BYTES:
         raise ValueError("Ochilgan arxiv juda katta yoki fayllari juda ko'p.")
