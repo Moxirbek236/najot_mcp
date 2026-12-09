@@ -26,7 +26,7 @@ from urllib.parse import parse_qs, parse_qsl, urlparse
 import httpx
 from dotenv import load_dotenv
 from mcp.server.fastmcp import FastMCP
-from mcp.types import Image, TextContent, ToolAnnotations
+from mcp.types import ImageContent, TextContent, ToolAnnotations
 from playwright.async_api import async_playwright
 
 # .env server.py bilan bir papkadan o'qiladi (Claude qaysi papkadan ishga tushirmasin)
@@ -556,7 +556,7 @@ async def screenshot_notion_page(notion_url: str, full_page: bool = True, wait_m
                 note += f" Sahifani ochishda xabar: {navigation_error}"
             return [
                 TextContent(type="text", text=note),
-                Image(data=screenshot, mimeType="image/png"),
+                ImageContent(type="image", data=base64.b64encode(screenshot).decode("ascii"), mimeType="image/png"),
             ]
         finally:
             await browser.close()
