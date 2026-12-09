@@ -375,7 +375,8 @@ async def submit_homework_review(
     qayta yuborib, "tasdiqlayman, yubor" deganidan keyingina ishlating.
     Bir tasdiq faqat bitta o'quvchi uchun amal qiladi.
 
-    homework_chat_id = homework chat ID; message = tasdiqlangan izoh;
+    homework_chat_id = get_student_submission natijasidagi talabaning yuborgan
+    xabariga tegishli homeworkChatId; message = tasdiqlangan izoh;
     score = bonus qo'shilgan yakuniy jami ball; allow_resubmission = qayta topshirish;
     attachments = ixtiyoriy fayl obyektlari ro'yxati.
     """
@@ -525,6 +526,7 @@ async def get_student_submission(homework_id: int, student_id: int, max_chars: i
         sender = c.get("sender") or {}
         is_student = sender.get("userType") == 2
         messages.append({
+            "homeworkChatId": c.get("id"),
             "from": "student" if is_student else "teacher_or_other",
             "message": c.get("message"),
             "status": c.get("status"),
