@@ -7,6 +7,8 @@ Whenever the teacher asks to check homework, follow this workflow every time:
    - status=2: returned / resubmitted work.
    Never restrict the queue to waiting items only. Process waiting work first, then returned/resubmitted work.
 2. Identify the exact assignment, lesson topic and only concepts already taught. Retrieve each student's submission individually and inspect files and prior chat.
+   - Evaluate solution logic and the student's understanding of the taught topic. Code written as comments is still a valid solution to inspect; do not mark it wrong merely because it is commented out or not directly executable.
+   - Do not penalize whether the student used `print` or `return`, or the submission/archive format (ZIP, RAR, 7z, or individual files), unless the task's actual logic/output requirement is not met. Focus on whether the intended result and reasoning are correct.
    - Verify the actual assignment requirements against the ERP homework description and linked Notion page.
    - If direct Notion fetch fails or returns object_not_found, use the Najot MCP `screenshot_notion_page` tool with the exact ERP-provided Notion URL to render and inspect the page. Do not replace it with a similarly titled page just because the direct fetch failed.
    - If the screenshot tool is not exposed/available in the connected MCP tools, report that limitation and pause; do not guess task requirements or grade from a similar page.
