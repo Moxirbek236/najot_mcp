@@ -435,6 +435,9 @@ async def submit_homework_review(
     xabariga tegishli homeworkChatId; message = tasdiqlangan izoh;
     score = bonus qo'shilgan yakuniy jami ball; allow_resubmission = qayta topshirish;
     attachments = ixtiyoriy fayl obyektlari ro'yxati.
+
+    Majburiy qoida: yakuniy score 60 dan kichik bo'lsa, allowResubmission
+    avtomatik True qilinadi (caller False yuborgan bo'lsa ham).
     """
     if not isinstance(homework_chat_id, int) or homework_chat_id <= 0:
         raise ValueError("homework_chat_id musbat integer bo'lishi kerak.")
@@ -444,6 +447,8 @@ async def submit_homework_review(
         raise ValueError("score manfiy bo'lmagan son bo'lishi kerak.")
     if not isinstance(allow_resubmission, bool):
         raise ValueError("allow_resubmission boolean bo'lishi kerak.")
+    # Yakuniy ball 60 dan past bo'lsa qayta topshirish har doim yoqiladi.
+    allow_resubmission = allow_resubmission or score < 60
     if attachments is None:
         attachments = []
     if not isinstance(attachments, list):
