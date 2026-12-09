@@ -559,22 +559,23 @@ async def get_student_submission(homework_id: int, student_id: int, max_chars: i
 
 
 @mcp.tool(annotations=_RO)
-async def screenshot_notion_page(notion_url: str, full_page: bool = True, wait_ms: int = 1800):
+async def screenshot_notion_page(notion_url: str, full_page: bool = True, wait_ms: int = 3500):
     """
     Ommaga ochiq Notion sahifasini Chromium brauzerida ochib screenshot qaytaradi.
-    Faqat HTTPS notion.so / notion.site va ularning subdomainlariga ruxsat beriladi.
+    HTTPS app.notion.com, notion.so, notion.site va ularning ruxsat etilgan subdomainlari qabul qilinadi.
     Login talab qiladigan sahifalarni chetlab o'tmaydi; login yoki ruxsat sahifasi chiqsa,
     o'sha holatning screenshotini qaytaradi. Begona hostga yo'naltirishlar bloklanadi.
     """
     parsed = urlparse(notion_url)
     host = (parsed.hostname or "").lower()
-    allowed = host == "notion.so" or host.endswith(".notion.so") or host == "notion.site" or host.endswith(".notion.site")
+    allowed = (host == "app.notion.com" or host == "notion.so" or host.endswith(".notion.so")
+               or host == "notion.site" or host.endswith(".notion.site"))
     try:
         port = parsed.port
     except ValueError:
         port = -1
     if parsed.scheme != "https" or not allowed or parsed.username or parsed.password or port not in (None, 443):
-        raise ValueError("Faqat HTTPS orqali ochiladigan public notion.so yoki notion.site havolalari qabul qilinadi.")
+        raise ValueError("Faqat HTTPS app.notion.com, notion.so yoki notion.site havolalari qabul qilinadi.")
 
     wait_ms = max(0, min(int(wait_ms), 5000))
     async with async_playwright() as p:
@@ -594,7 +595,8 @@ async def screenshot_notion_page(notion_url: str, full_page: bool = True, wait_m
                 request_url = urlparse(route.request.url)
                 request_host = (request_url.hostname or "").lower()
                 request_allowed = (
-                    request_host == "notion.so" or request_host.endswith(".notion.so")
+                    request_host == "app.notion.com"
+                    or request_host == "notion.so" or request_host.endswith(".notion.so")
                     or request_host == "notion.site" or request_host.endswith(".notion.site")
                 )
                 if route.request.is_navigation_request() and (request_url.scheme != "https" or not request_allowed):
@@ -604,7 +606,13 @@ async def screenshot_notion_page(notion_url: str, full_page: bool = True, wait_m
 
             await page.route("**/*", guard_navigation)
             try:
-                await page.goto(notion_url, wait_until="domcontentloaded", timeout=30000)
+                # "commit" tezroq qaytadi; Notion SPA kontenti keyin alohida kutiladi.
+                await page.goto(notion_url, wait_until="commit", timeout=60000)
+                await page.locator("body").wait_for(state="visible", timeout=20000)
+                try:
+                    await page.wait_for_load_state("domcontentloaded", timeout=20000)
+                except Exception:
+                    pass  # SPA yoki tashqi resurslar DOMContentLoaded ni kechiktirishi mumkin.
                 if wait_ms:
                     await page.wait_for_timeout(wait_ms)
                 # Notion interstitial bo'lsa, faqat aniq Notion manziliga olib boruvchi
