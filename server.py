@@ -787,7 +787,7 @@ async def fetch_notion_page(notion_url: str, max_chars: int = 30000) -> str:
             title = await page.title()
             final_url = page.url
             body_text = await page.locator("body").inner_text(timeout=10000)
-            body_text = re.sub(r"\\n{3,}", "\\n\\n", body_text).strip()
+            body_text = re.sub(r"\n{3,}", "\n\n", body_text).strip()
             if not body_text or len(body_text) < 20:
                 return json.dumps({
                     "success": False,
