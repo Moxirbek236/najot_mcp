@@ -620,17 +620,18 @@ async def get_student_submission(homework_id: int, student_id: int, max_chars: i
 
 
 @mcp.tool(annotations=_RO)
-async def screenshot_notion_page(notion_url: str, full_page: bool = True, wait_ms: int = 3500):
+async def screenshot_notion_page(notion_url: str, full_page: bool = True, wait_ms: int = 1200):
     """
-    Ommaga ochiq Notion sahifasini Chromium brauzerida ochib screenshot qaytaradi.
-    HTTPS app.notion.com, notion.so, notion.site va ularning ruxsat etilgan subdomainlari qabul qilinadi.
-    Login talab qiladigan sahifalarni chetlab o'tmaydi; login yoki ruxsat sahifasi chiqsa,
-    o'sha holatning screenshotini qaytaradi. Begona hostga yo'naltirishlar bloklanadi.
+    Ommaga ochiq Notion sahifasini Chromium'da screenshot qiladi.
+    Faqat public Notion URL'lari; login yoki workspace ruxsatini chetlab o'tmaydi.
     """
     parsed = urlparse(notion_url)
     host = (parsed.hostname or "").lower()
-    allowed = (host == "app.notion.com" or host == "notion.so" or host.endswith(".notion.so")
-               or host == "notion.site" or host.endswith(".notion.site"))
+    allowed = (
+        host == "app.notion.com"
+        or host == "notion.so" or host.endswith(".notion.so")
+        or host == "notion.site" or host.endswith(".notion.site")
+    )
     try:
         port = parsed.port
     except ValueError:
@@ -638,7 +639,7 @@ async def screenshot_notion_page(notion_url: str, full_page: bool = True, wait_m
     if parsed.scheme != "https" or not allowed or parsed.username or parsed.password or port not in (None, 443):
         raise ValueError("Faqat HTTPS app.notion.com, notion.so yoki notion.site havolalari qabul qilinadi.")
 
-    wait_ms = max(0, min(int(wait_ms), 5000))
+    wait_ms = max(0, min(int(wait_ms), 2500))
     async with async_playwright() as p:
         launch_options = {"headless": True}
         executable = os.environ.get("PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH")
@@ -649,60 +650,45 @@ async def screenshot_notion_page(notion_url: str, full_page: bool = True, wait_m
             context = await browser.new_context(
                 viewport={"width": 1440, "height": 1000},
                 device_scale_factor=1,
+                locale="en-US",
             )
             page = await context.new_page()
+            page.set_default_timeout(4000)
 
-            async def guard_navigation(route):
-                request_url = urlparse(route.request.url)
-                request_host = (request_url.hostname or "").lower()
-                request_allowed = (
-                    request_host == "app.notion.com"
-                    or request_host == "notion.so" or request_host.endswith(".notion.so")
-                    or request_host == "notion.site" or request_host.endswith(".notion.site")
+            async def guard_request(route):
+                request = route.request
+                target = urlparse(request.url)
+                target_host = (target.hostname or "").lower()
+                target_allowed = (
+                    target_host == "app.notion.com"
+                    or target_host == "notion.so" or target_host.endswith(".notion.so")
+                    or target_host == "notion.site" or target_host.endswith(".notion.site")
                 )
-                if route.request.is_navigation_request() and (request_url.scheme != "https" or not request_allowed):
+                if request.is_navigation_request() and (target.scheme != "https" or not target_allowed):
+                    await route.abort()
+                elif request.resource_type in {"image", "media", "font"}:
                     await route.abort()
                 else:
                     await route.continue_()
 
-            await page.route("**/*", guard_navigation)
+            await page.route("**/*", guard_request)
+            navigation_error = None
             try:
-                # "commit" tezroq qaytadi; Notion SPA kontenti keyin alohida kutiladi.
-                await page.goto(notion_url, wait_until="commit", timeout=60000)
-                await page.locator("body").wait_for(state="visible", timeout=20000)
-                try:
-                    await page.wait_for_load_state("domcontentloaded", timeout=20000)
-                except Exception:
-                    pass  # SPA yoki tashqi resurslar DOMContentLoaded ni kechiktirishi mumkin.
-                if wait_ms:
-                    await page.wait_for_timeout(wait_ms)
-                # Notion interstitial bo'lsa, faqat aniq Notion manziliga olib boruvchi
-                # ko'rinadigan havolani bosamiz; umumiy yoki noma'lum tugmalar bosilmaydi.
-                for link in await page.locator("a:visible").all():
-                    try:
-                        href = await link.get_attribute("href")
-                        label = (await link.inner_text()).strip().lower()
-                        target = urlparse(href or "")
-                        target_host = (target.hostname or "").lower()
-                        target_allowed = (
-                            target.scheme == "https" and (
-                                target_host == "notion.so" or target_host.endswith(".notion.so")
-                                or target_host == "notion.site" or target_host.endswith(".notion.site")
-                            )
-                        )
-                        if target_allowed and label in {"continue to notion", "visit notion page", "open notion page"}:
-                            await link.click(timeout=1500)
-                            await page.wait_for_load_state("domcontentloaded", timeout=10000)
-                            break
-                    except Exception:
-                        continue
+                await page.goto(notion_url, wait_until="commit", timeout=12000)
             except Exception as exc:
-                # Navigation errors can still leave a useful browser error/interstitial page.
                 navigation_error = f"{type(exc).__name__}: {exc}"
-            else:
-                navigation_error = None
 
-            screenshot = await page.screenshot(full_page=bool(full_page), type="png")
+            try:
+                await page.wait_for_function(
+                    "() => document.body && document.body.innerText.trim().length > 20",
+                    timeout=5000,
+                )
+            except Exception:
+                pass
+            if wait_ms:
+                await page.wait_for_timeout(wait_ms)
+
+            screenshot = await page.screenshot(full_page=bool(full_page), type="png", timeout=5000)
             note = "Public Notion sahifasi screenshoti."
             if navigation_error:
                 note += f" Sahifani ochishda xabar: {navigation_error}"
