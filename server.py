@@ -714,6 +714,104 @@ async def screenshot_notion_page(notion_url: str, full_page: bool = True, wait_m
             await browser.close()
 
 
+@mcp.tool(annotations=_RO)
+async def fetch_notion_page(notion_url: str, max_chars: int = 30000) -> str:
+    """
+    Public Notion sahifasining matnini URL orqali o'qiydi.
+    Sahifa egasi/workspace'iga ulanish talab qilinmaydi; login talab qiladigan
+    sahifalar uchun autentifikatsiyani chetlab o'tmaydi.
+    """
+    parsed = urlparse(notion_url)
+    host = (parsed.hostname or "").lower()
+    allowed_hosts = (
+        host == "app.notion.com"
+        or host == "notion.so" or host.endswith(".notion.so")
+        or host == "notion.site" or host.endswith(".notion.site")
+    )
+    try:
+        port = parsed.port
+    except ValueError:
+        port = -1
+    if (parsed.scheme != "https" or not allowed_hosts
+            or parsed.username or parsed.password or port not in (None, 443)):
+        raise ValueError("Faqat HTTPS app.notion.com, notion.so yoki notion.site public URL'lari qabul qilinadi.")
+
+    max_chars = max(1000, min(int(max_chars), 100000))
+    async with async_playwright() as p:
+        launch_options = {"headless": True}
+        executable = os.environ.get("PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH")
+        if executable:
+            launch_options["executable_path"] = executable
+        browser = await p.chromium.launch(**launch_options)
+        try:
+            context = await browser.new_context(
+                viewport={"width": 1440, "height": 1100},
+                device_scale_factor=1,
+                locale="en-US",
+            )
+            page = await context.new_page()
+            page.set_default_navigation_timeout(45000)
+            page.set_default_timeout(12000)
+
+            async def guard_navigation(route):
+                target = urlparse(route.request.url)
+                target_host = (target.hostname or "").lower()
+                target_allowed = (
+                    target_host == "app.notion.com"
+                    or target_host == "notion.so" or target_host.endswith(".notion.so")
+                    or target_host == "notion.site" or target_host.endswith(".notion.site")
+                )
+                if route.request.is_navigation_request() and (
+                    target.scheme != "https" or not target_allowed
+                ):
+                    await route.abort()
+                else:
+                    await route.continue_()
+
+            await page.route("**/*", guard_navigation)
+            navigation_error = None
+            try:
+                await page.goto(notion_url, wait_until="domcontentloaded", timeout=45000)
+            except Exception as exc:
+                navigation_error = f"{type(exc).__name__}: {exc}"
+
+            # Notion is an SPA: DOMContentLoaded may happen before its blocks render.
+            try:
+                await page.wait_for_function(
+                    "() => document.body && document.body.innerText.trim().length > 40",
+                    timeout=15000,
+                )
+            except Exception:
+                pass
+
+            title = await page.title()
+            final_url = page.url
+            body_text = await page.locator("body").inner_text(timeout=10000)
+            body_text = re.sub(r"\\n{3,}", "\\n\\n", body_text).strip()
+            if not body_text or len(body_text) < 20:
+                return json.dumps({
+                    "success": False,
+                    "url": final_url,
+                    "title": title,
+                    "error": "Sahifa matni topilmadi. Sahifa private, login talab qilishi yoki Notion bloklari yuklanmagan bo'lishi mumkin.",
+                    "navigationError": navigation_error,
+                }, ensure_ascii=False, indent=2)
+
+            result = {
+                "success": True,
+                "url": final_url,
+                "title": title,
+                "content": body_text[:max_chars],
+                "truncated": len(body_text) > max_chars,
+                "contentLength": len(body_text),
+            }
+            if navigation_error:
+                result["navigationWarning"] = navigation_error
+            return json.dumps(result, ensure_ascii=False, indent=2)
+        finally:
+            await browser.close()
+
+
 # ---------------------------------------------------------------------------
 # HTTP (server) rejimi: admin sahifa, himoya qatlami, ishga tushirish
 # ---------------------------------------------------------------------------
