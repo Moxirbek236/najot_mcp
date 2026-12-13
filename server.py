@@ -1058,11 +1058,11 @@ async def fetch_notion_page(notion_url: str, max_chars: int = 30000) -> str:
                                 api_clean = []
                                 api_seen = set()
                                 for item in api_lines:
-                                    line = re.sub(r"\\s+", " ", str(item)).strip()
+                                    line = re.sub(r"\s+", " ", str(item)).strip()
                                     if line and line not in api_seen:
                                         api_seen.add(line)
                                         api_clean.append(line)
-                                api_content = "\\n".join(api_clean).strip()
+                                api_content = "\n".join(api_clean).strip()
                                 if len(api_content) >= 20:
                                     return json.dumps({
                                         "success": True,
