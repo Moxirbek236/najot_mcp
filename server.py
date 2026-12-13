@@ -1062,6 +1062,37 @@ async def fetch_notion_page(notion_url: str, max_chars: int = 30000) -> str:
                                 api_data = None
                             if api_data is not None:
                                 api_lines = record_map_text(api_data)
+                                # Diagnostika: API qaytargan obyektning blok tuzilishini aniqlash.
+                                if not api_lines:
+                                    def inspect_shape(node, depth=0):
+                                        if depth > 5 or not isinstance(node, (dict, list)):
+                                            return []
+                                        found_shapes = []
+                                        if isinstance(node, dict):
+                                            if "block" in node:
+                                                block_node = node.get("block")
+                                                block_count = len(block_node) if isinstance(block_node, (dict, list)) else -1
+                                                sample = next(iter(block_node.values()), {}) if isinstance(block_node, dict) and block_node else {}
+                                                sample_value = sample.get("value", {}) if isinstance(sample, dict) else {}
+                                                sample_props = sample_value.get("properties", {}) if isinstance(sample_value, dict) else {}
+                                                found_shapes.append({
+                                                    "pathDepth": depth,
+                                                    "blockCount": block_count,
+                                                    "sampleKeys": list(sample.keys())[:12] if isinstance(sample, dict) else [],
+                                                    "valueKeys": list(sample_value.keys())[:12] if isinstance(sample_value, dict) else [],
+                                                    "propertyKeys": list(sample_props.keys())[:12] if isinstance(sample_props, dict) else [],
+                                                })
+                                            for child in node.values():
+                                                found_shapes.extend(inspect_shape(child, depth + 1))
+                                        else:
+                                            for child in node[:10]:
+                                                found_shapes.extend(inspect_shape(child, depth + 1))
+                                        return found_shapes[:8]
+                                    http_error += (
+                                        " API JSON top-level keys="
+                                        + str(list(api_data.keys())[:20] if isinstance(api_data, dict) else type(api_data).__name__)
+                                        + "; shape=" + json.dumps(inspect_shape(api_data), ensure_ascii=False)[:1800]
+                                    )
                                 api_clean = []
                                 api_seen = set()
                                 for item in api_lines:
