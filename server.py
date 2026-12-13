@@ -1030,7 +1030,14 @@ async def fetch_notion_page(notion_url: str, max_chars: int = 30000) -> str:
                     r"([0-9a-fA-F]{32})(?:[?#/]|$)",
                     urlparse(current_url).path.rstrip("/").split("/")[-1],
                 )
-                page_id = page_match.group(1) if page_match else None
+                page_id = None
+                if page_match:
+                    raw_page_id = page_match.group(1).lower()
+                    # Notion API pageId qiymatini UUID formatida kutadi.
+                    page_id = (
+                        f"{raw_page_id[:8]}-{raw_page_id[8:12]}-{raw_page_id[12:16]}-"
+                        f"{raw_page_id[16:20]}-{raw_page_id[20:]}"
+                    )
                 if page_id:
                     try:
                         api_response = await client.post(
