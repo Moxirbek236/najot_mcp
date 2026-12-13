@@ -704,49 +704,126 @@ async def screenshot_notion_page(notion_url: str, full_page: bool = True, wait_m
 async def fetch_notion_page(notion_url: str, max_chars: int = 30000) -> str:
     """
     Public Notion sahifasini akkaunt/workspace ulanishisiz o'qiydi.
-    Avval yengil HTTP so'rovi bilan server-render qilingan HTML olinadi;
-    kontent HTML'da bo'lmasa, qisqa timeout bilan Chromium fallback ishlaydi.
+    HTTP HTML parsing birinchi urinish; natija yetarli bo'lmasa Chromium SPA fallback.
+    app.notion.com, notion.so va notion.site public URL'lari qo'llab-quvvatlanadi.
     """
     def allowed_notion_url(value: str) -> bool:
-        parsed_url = urlparse(value)
-        hostname = (parsed_url.hostname or "").lower()
         try:
+            parsed_url = urlparse(value)
+            hostname = (parsed_url.hostname or "").lower().rstrip(".")
             port = parsed_url.port
-        except ValueError:
+        except (TypeError, ValueError):
             return False
+        allowed_host = (
+            hostname == "app.notion.com"
+            or hostname == "notion.so" or hostname.endswith(".notion.so")
+            or hostname == "notion.site" or hostname.endswith(".notion.site")
+        )
         return (
             parsed_url.scheme == "https"
-            and (hostname == "notion.so" or hostname.endswith(".notion.so")
-                 or hostname == "notion.site" or hostname.endswith(".notion.site"))
-            and not parsed_url.username and not parsed_url.password
+            and allowed_host
+            and not parsed_url.username
+            and not parsed_url.password
             and port in (None, 443)
         )
 
     if not allowed_notion_url(notion_url):
-        raise ValueError("Faqat HTTPS notion.so va notion.site public URL'lari qabul qilinadi.")
+        raise ValueError(
+            "Faqat HTTPS app.notion.com, notion.so va notion.site URL'lari qabul qilinadi."
+        )
 
-    max_chars = max(1000, min(int(max_chars), 100000))
+    try:
+        max_chars = max(1000, min(int(max_chars), 100000))
+    except (TypeError, ValueError):
+        max_chars = 30000
+
     headers = {
         "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         ),
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.9,uz;q=0.8",
+        "Cache-Control": "no-cache",
     }
 
-    # Public Notion Sites ko'pincha matnni HTML ichida server-render qiladi.
-    # Bu yo'l Chromium ishga tushirish va SPA resurslarini kutish xarajatini chetlab o'tadi.
+    def extract_html_text(source: str) -> tuple[str, str]:
+        """HTML ichidan ko'rinadigan matn va title'ni ajratadi."""
+        from html.parser import HTMLParser
+
+        class VisibleTextParser(HTMLParser):
+            BLOCK_TAGS = {
+                "address", "article", "aside", "blockquote", "br", "dd", "div",
+                "dl", "dt", "fieldset", "figcaption", "figure", "footer", "form",
+                "h1", "h2", "h3", "h4", "h5", "h6", "header", "hr", "li",
+                "main", "nav", "ol", "p", "pre", "section", "table", "td",
+                "th", "tr", "ul",
+            }
+            SKIP_TAGS = {"script", "style", "noscript", "svg", "template"}
+
+            def __init__(self):
+                super().__init__(convert_charrefs=True)
+                self.parts = []
+                self.title_parts = []
+                self.skip_stack = []
+                self.in_title = False
+
+            def handle_starttag(self, tag, attrs):
+                tag = tag.lower()
+                if tag in self.SKIP_TAGS:
+                    self.skip_stack.append(tag)
+                    return
+                if self.skip_stack:
+                    return
+                if tag == "title":
+                    self.in_title = True
+                if tag in self.BLOCK_TAGS:
+                    self.parts.append("\n")
+
+            def handle_endtag(self, tag):
+                tag = tag.lower()
+                if self.skip_stack:
+                    if tag == self.skip_stack[-1]:
+                        self.skip_stack.pop()
+                    return
+                if tag == "title":
+                    self.in_title = False
+                if tag in self.BLOCK_TAGS:
+                    self.parts.append("\n")
+
+            def handle_data(self, data):
+                if self.skip_stack:
+                    return
+                if self.in_title:
+                    self.title_parts.append(data)
+                else:
+                    self.parts.append(data)
+
+        parser = VisibleTextParser()
+        try:
+            parser.feed(source)
+            parser.close()
+        except Exception:
+            # Noto'g'ri HTML bo'lsa ham mavjud matnni qaytarishga urinib ko'ramiz.
+            pass
+
+        title = re.sub(r"\s+", " ", html.unescape(" ".join(parser.title_parts))).strip()
+        visible = html.unescape("".join(parser.parts)).replace("\xa0", " ")
+        visible = re.sub(r"[ \t\f\v]+", " ", visible)
+        visible = re.sub(r" *\n *", "\n", visible)
+        visible = re.sub(r"\n{3,}", "\n\n", visible).strip()
+        return title, visible
+
     http_error = None
     current_url = notion_url
     try:
         async with httpx.AsyncClient(
-            timeout=httpx.Timeout(7.0, connect=4.0),
+            timeout=httpx.Timeout(12.0, connect=6.0, read=10.0),
             follow_redirects=False,
             headers=headers,
         ) as client:
             response = None
-            for _ in range(6):
+            for _ in range(10):
                 response = await client.get(current_url)
                 if response.status_code not in (301, 302, 303, 307, 308):
                     break
@@ -755,20 +832,13 @@ async def fetch_notion_page(notion_url: str, max_chars: int = 30000) -> str:
                     break
                 next_url = str(httpx.URL(current_url).join(location))
                 if not allowed_notion_url(next_url):
-                    raise ValueError("Notion sahifasi ruxsat etilmagan hostga yo'naltirdi.")
+                    raise ValueError(
+                        f"Notion ruxsat etilmagan hostga yo'naltirdi: {urlparse(next_url).hostname}"
+                    )
                 current_url = next_url
 
             if response is not None and response.status_code == 200:
-                source = response.text
-                title_match = re.search(r"<title[^>]*>(.*?)</title>", source, re.I | re.S)
-                title = html.unescape(re.sub(r"<[^>]+>", "", title_match.group(1))).strip() if title_match else ""
-                visible = re.sub(r"<!--.*?-->", " ", source, flags=re.S)
-                visible = re.sub(r"<(script|style|noscript|svg)[^>]*>.*?</\1>", " ", visible, flags=re.I | re.S)
-                visible = re.sub(r"<(br|/p|/div|/li|/h[1-6]|/tr|/section|/article)[^>]*>", "\n", visible, flags=re.I)
-                visible = html.unescape(re.sub(r"<[^>]+>", " ", visible))
-                visible = re.sub(r"[ \t\f\v]+", " ", visible)
-                visible = re.sub(r"\n[ \t]+", "\n", visible)
-                visible = re.sub(r"\n{3,}", "\n\n", visible).strip()
+                title, visible = extract_html_text(response.text)
                 if len(visible) >= 40:
                     return json.dumps({
                         "success": True,
@@ -779,13 +849,18 @@ async def fetch_notion_page(notion_url: str, max_chars: int = 30000) -> str:
                         "truncated": len(visible) > max_chars,
                         "contentLength": len(visible),
                     }, ensure_ascii=False, indent=2)
-                http_error = f"HTTP 200, ammo HTML ichida ko'rinadigan matn kam ({len(visible)} belgi)."
+                http_error = (
+                    "HTTP 200, lekin HTML ichida ko'rinadigan matn yetarli emas "
+                    f"({len(visible)} belgi)."
+                )
             elif response is not None:
                 http_error = f"Public sahifa HTTP {response.status_code} qaytardi."
+            else:
+                http_error = "HTTP so'rovidan javob olinmadi."
     except Exception as exc:
         http_error = f"{type(exc).__name__}: {exc}"
 
-    # HTML'da matn bo'lmasa, Notion SPA'ni Chromium orqali o'qiymiz.
+    # Notion SPA yoki HTTP orqali matn olinmagan holatlar uchun Chromium fallback.
     try:
         async with async_playwright() as p:
             launch_options = {"headless": True}
@@ -798,9 +873,10 @@ async def fetch_notion_page(notion_url: str, max_chars: int = 30000) -> str:
                     viewport={"width": 1440, "height": 1100},
                     device_scale_factor=1,
                     locale="en-US",
+                    java_script_enabled=True,
                 )
                 page = await context.new_page()
-                page.set_default_timeout(5000)
+                page.set_default_timeout(10000)
 
                 async def guard_navigation(route):
                     target = route.request.url
@@ -812,33 +888,61 @@ async def fetch_notion_page(notion_url: str, max_chars: int = 30000) -> str:
                 await page.route("**/*", guard_navigation)
                 navigation_error = None
                 try:
-                    await page.goto(current_url, wait_until="commit", timeout=12000)
+                    await page.goto(current_url, wait_until="domcontentloaded", timeout=20000)
                 except Exception as exc:
                     navigation_error = f"{type(exc).__name__}: {exc}"
 
                 try:
                     await page.wait_for_function(
-                        "() => document.body && document.body.innerText.trim().length > 40",
-                        timeout=7000,
+                        """() => {
+                            const body = document.body;
+                            const main = document.querySelector('main, [role="main"]');
+                            return !!body && (
+                                (main && main.innerText.trim().length > 40) ||
+                                body.innerText.trim().length > 40
+                            );
+                        }""",
+                        timeout=15000,
                     )
                 except Exception:
                     pass
 
+                # Notion uzun sahifalarda bloklarni scroll paytida yuklashi mumkin.
+                for _ in range(4):
+                    try:
+                        await page.evaluate(
+                            "() => window.scrollTo(0, document.body.scrollHeight)"
+                        )
+                        await page.wait_for_timeout(350)
+                    except Exception:
+                        break
+
                 title = await page.title()
                 final_url = page.url
+                if not allowed_notion_url(final_url):
+                    return json.dumps({
+                        "success": False,
+                        "url": final_url,
+                        "error": "Notion sahifasi ruxsat etilmagan manzilga yo'naltirdi.",
+                        "httpFallback": http_error,
+                    }, ensure_ascii=False, indent=2)
+
                 try:
-                    body_text = await page.locator("body").inner_text(timeout=3000)
+                    body_text = await page.locator("body").inner_text(timeout=5000)
                 except Exception as exc:
                     body_text = ""
                     navigation_error = navigation_error or f"{type(exc).__name__}: {exc}"
 
+                body_text = body_text.replace("\xa0", " ")
+                body_text = re.sub(r"[ \t]+\n", "\n", body_text)
                 body_text = re.sub(r"\n{3,}", "\n\n", body_text).strip()
+
                 if len(body_text) < 20:
                     return json.dumps({
                         "success": False,
                         "url": final_url,
                         "title": title,
-                        "error": "Public Notion sahifasidan matn olinmadi.",
+                        "error": "Public Notion sahifasidan matn olinmadi. Sahifa public ekanini tekshiring.",
                         "httpFallback": http_error,
                         "navigationError": navigation_error,
                     }, ensure_ascii=False, indent=2)
