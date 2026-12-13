@@ -1078,7 +1078,12 @@ async def fetch_notion_page(notion_url: str, max_chars: int = 30000) -> str:
                                     f"(javob={len(api_response.content)} bayt)."
                                 )
                         else:
-                            http_error += f" Public API HTTP {api_response.status_code}."
+                            # HTTP xatosining qisqa javob tanasini diagnostika uchun ko'rsatamiz.
+                            api_error_body = " ".join((api_response.text or "").split())[:600]
+                            http_error += (
+                                f" Public API HTTP {api_response.status_code}; "
+                                f"javob: {api_error_body or '[empty body]'}."
+                            )
                     except Exception as api_exc:
                         http_error += f" Public API: {type(api_exc).__name__}: {api_exc}."
     except Exception as exc:
