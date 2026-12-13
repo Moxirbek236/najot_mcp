@@ -1023,6 +1023,64 @@ async def fetch_notion_page(notion_url: str, max_chars: int = 30000) -> str:
                     f"HTML={len(response.content)} bayt, ko'rinadigan matn={len(visible)} belgi, "
                     f"JSON scriptlar={len(scripts)}, JSON parse xatolari={script_errors}."
                 )
+
+                # Public Notion sahifalarida kontent ba'zan HTML'ga emas,
+                # loadCachedPageChunk endpoint javobiga joylanadi.
+                page_match = re.search(
+                    r"([0-9a-fA-F]{32})(?:[?#/]|$)",
+                    urlparse(current_url).path.rstrip("/").split("/")[-1],
+                )
+                page_id = page_match.group(1) if page_match else None
+                if page_id:
+                    try:
+                        api_response = await client.post(
+                            "https://www.notion.so/api/v3/loadCachedPageChunk",
+                            json={
+                                "pageId": page_id,
+                                "limit": 100,
+                                "chunkNumber": 0,
+                                "cursor": {"stack": []},
+                                "verticalColumns": False,
+                            },
+                            headers={
+                                "Referer": current_url,
+                                "Origin": "https://www.notion.so",
+                                "Content-Type": "application/json",
+                            },
+                        )
+                        if api_response.status_code == 200:
+                            try:
+                                api_data = api_response.json()
+                            except ValueError:
+                                api_data = None
+                            if api_data is not None:
+                                api_lines = record_map_text(api_data)
+                                api_clean = []
+                                api_seen = set()
+                                for item in api_lines:
+                                    line = re.sub(r"\\s+", " ", str(item)).strip()
+                                    if line and line not in api_seen:
+                                        api_seen.add(line)
+                                        api_clean.append(line)
+                                api_content = "\\n".join(api_clean).strip()
+                                if len(api_content) >= 20:
+                                    return json.dumps({
+                                        "success": True,
+                                        "method": "notion_public_api",
+                                        "url": current_url,
+                                        "title": title,
+                                        "content": api_content[:max_chars],
+                                        "truncated": len(api_content) > max_chars,
+                                        "contentLength": len(api_content),
+                                    }, ensure_ascii=False, indent=2)
+                                http_error += (
+                                    f" Public API HTTP 200, lekin blok matni topilmadi "
+                                    f"(javob={len(api_response.content)} bayt)."
+                                )
+                        else:
+                            http_error += f" Public API HTTP {api_response.status_code}."
+                    except Exception as api_exc:
+                        http_error += f" Public API: {type(api_exc).__name__}: {api_exc}."
     except Exception as exc:
         http_error = f"{type(exc).__name__}: {exc}"
 
