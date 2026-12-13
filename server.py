@@ -882,6 +882,9 @@ async def fetch_notion_page(notion_url: str, max_chars: int = 30000) -> str:
                     if isinstance(blocks, dict):
                         for block_entry in blocks.values():
                             block_value = block_entry.get("value", {}) if isinstance(block_entry, dict) else {}
+                            # Public API block entry ichida value yana {value, role} wrapper bo'lishi mumkin.
+                            if isinstance(block_value, dict) and isinstance(block_value.get("value"), dict):
+                                block_value = block_value["value"]
                             props = block_value.get("properties", {}) if isinstance(block_value, dict) else {}
                             if isinstance(props, dict):
                                 for prop_value in props.values():
