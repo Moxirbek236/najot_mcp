@@ -703,9 +703,9 @@ async def screenshot_notion_page(notion_url: str, full_page: bool = True, wait_m
 @mcp.tool(annotations=_RO)
 async def fetch_notion_page(notion_url: str, max_chars: int = 30000) -> str:
     """
-    Public Notion sahifasini akkaunt/workspace ulanishisiz o'qiydi.
-    HTTP HTML parsing birinchi urinish; natija yetarli bo'lmasa Chromium SPA fallback.
-    app.notion.com, notion.so va notion.site public URL'lari qo'llab-quvvatlanadi.
+    Public Notion sahifasini HTTP orqali o'qiydi.
+    HTML ko'rinadigan matni va Notion'ning serverga joylangan recordMap JSON ma'lumotlarini tahlil qiladi.
+    Render'da xotira sarflaydigan Chromium fallback ishlatilmaydi.
     """
     def allowed_notion_url(value: str) -> bool:
         try:
@@ -747,11 +747,11 @@ async def fetch_notion_page(notion_url: str, max_chars: int = 30000) -> str:
         "Cache-Control": "no-cache",
     }
 
-    def extract_html_text(source: str) -> tuple[str, str]:
-        """HTML ichidan ko'rinadigan matn va title'ni ajratadi."""
+    def extract_html_data(source: str) -> tuple[str, str, list[str]]:
+        """HTML ko'rinadigan matni, title va JSON scriptlarini ajratadi."""
         from html.parser import HTMLParser
 
-        class VisibleTextParser(HTMLParser):
+        class NotionHTMLParser(HTMLParser):
             BLOCK_TAGS = {
                 "address", "article", "aside", "blockquote", "br", "dd", "div",
                 "dl", "dt", "fieldset", "figcaption", "figure", "footer", "form",
@@ -759,17 +759,27 @@ async def fetch_notion_page(notion_url: str, max_chars: int = 30000) -> str:
                 "main", "nav", "ol", "p", "pre", "section", "table", "td",
                 "th", "tr", "ul",
             }
-            SKIP_TAGS = {"script", "style", "noscript", "svg", "template"}
+            SKIP_TAGS = {"style", "noscript", "svg", "template"}
 
             def __init__(self):
                 super().__init__(convert_charrefs=True)
                 self.parts = []
                 self.title_parts = []
+                self.scripts = []
+                self.current_script = None
                 self.skip_stack = []
                 self.in_title = False
 
             def handle_starttag(self, tag, attrs):
                 tag = tag.lower()
+                attrs = dict(attrs)
+                if tag == "script":
+                    self.current_script = {
+                        "id": attrs.get("id", ""),
+                        "type": attrs.get("type", ""),
+                        "parts": [],
+                    }
+                    return
                 if tag in self.SKIP_TAGS:
                     self.skip_stack.append(tag)
                     return
@@ -782,6 +792,16 @@ async def fetch_notion_page(notion_url: str, max_chars: int = 30000) -> str:
 
             def handle_endtag(self, tag):
                 tag = tag.lower()
+                if tag == "script" and self.current_script is not None:
+                    script_text = "".join(self.current_script["parts"]).strip()
+                    if script_text:
+                        self.scripts.append({
+                            "id": self.current_script["id"],
+                            "type": self.current_script["type"],
+                            "text": script_text,
+                        })
+                    self.current_script = None
+                    return
                 if self.skip_stack:
                     if tag == self.skip_stack[-1]:
                         self.skip_stack.pop()
@@ -792,6 +812,9 @@ async def fetch_notion_page(notion_url: str, max_chars: int = 30000) -> str:
                     self.parts.append("\n")
 
             def handle_data(self, data):
+                if self.current_script is not None:
+                    self.current_script["parts"].append(data)
+                    return
                 if self.skip_stack:
                     return
                 if self.in_title:
@@ -799,12 +822,11 @@ async def fetch_notion_page(notion_url: str, max_chars: int = 30000) -> str:
                 else:
                     self.parts.append(data)
 
-        parser = VisibleTextParser()
+        parser = NotionHTMLParser()
         try:
             parser.feed(source)
             parser.close()
         except Exception:
-            # Noto'g'ri HTML bo'lsa ham mavjud matnni qaytarishga urinib ko'ramiz.
             pass
 
         title = re.sub(r"\s+", " ", html.unescape(" ".join(parser.title_parts))).strip()
@@ -812,18 +834,78 @@ async def fetch_notion_page(notion_url: str, max_chars: int = 30000) -> str:
         visible = re.sub(r"[ \t\f\v]+", " ", visible)
         visible = re.sub(r" *\n *", "\n", visible)
         visible = re.sub(r"\n{3,}", "\n\n", visible).strip()
-        return title, visible
+        return title, visible, parser.scripts
+
+    def record_map_text(value) -> list[str]:
+        """Notion recordMap ichidagi bloklarning rich-text qiymatlarini tartib bilan yig'adi."""
+        found = []
+        seen = set()
+
+        def add(text):
+            if not isinstance(text, str):
+                return
+            text = html.unescape(text).replace("\xa0", " ").strip()
+            if text and text not in seen:
+                seen.add(text)
+                found.append(text)
+
+        def rich_text(node):
+            if isinstance(node, str):
+                add(node)
+            elif isinstance(node, list):
+                # Notion rich text: [text, annotations] yoki oddiy nested list.
+                if node and isinstance(node[0], str):
+                    add(node[0])
+                else:
+                    for child in node:
+                        rich_text(child)
+            elif isinstance(node, dict):
+                plain = node.get("plain_text")
+                if isinstance(plain, str):
+                    add(plain)
+                text_obj = node.get("text")
+                if isinstance(text_obj, dict) and isinstance(text_obj.get("content"), str):
+                    add(text_obj["content"])
+                elif isinstance(text_obj, str):
+                    add(text_obj)
+                for key in ("title", "rich_text", "caption", "description"):
+                    if key in node:
+                        rich_text(node[key])
+
+        def find_record_maps(node, depth=0):
+            if depth > 30 or not isinstance(node, (dict, list)):
+                return
+            if isinstance(node, dict):
+                record_map = node.get("recordMap")
+                if isinstance(record_map, dict):
+                    blocks = record_map.get("block", {})
+                    if isinstance(blocks, dict):
+                        for block_entry in blocks.values():
+                            block_value = block_entry.get("value", {}) if isinstance(block_entry, dict) else {}
+                            props = block_value.get("properties", {}) if isinstance(block_value, dict) else {}
+                            if isinstance(props, dict):
+                                for prop_value in props.values():
+                                    rich_text(prop_value)
+                for child in node.values():
+                    find_record_maps(child, depth + 1)
+            else:
+                for child in node:
+                    find_record_maps(child, depth + 1)
+
+        find_record_maps(value)
+        return found
 
     http_error = None
     current_url = notion_url
     try:
         async with httpx.AsyncClient(
-            timeout=httpx.Timeout(12.0, connect=6.0, read=10.0),
+            timeout=httpx.Timeout(18.0, connect=7.0, read=15.0),
             follow_redirects=False,
             headers=headers,
+            limits=httpx.Limits(max_connections=4, max_keepalive_connections=2),
         ) as client:
             response = None
-            for _ in range(10):
+            for _ in range(8):
                 response = await client.get(current_url)
                 if response.status_code not in (301, 302, 303, 307, 308):
                     break
@@ -837,8 +919,12 @@ async def fetch_notion_page(notion_url: str, max_chars: int = 30000) -> str:
                     )
                 current_url = next_url
 
-            if response is not None and response.status_code == 200:
-                title, visible = extract_html_text(response.text)
+            if response is None:
+                http_error = "HTTP so'rovidan javob olinmadi."
+            elif response.status_code != 200:
+                http_error = f"Public sahifa HTTP {response.status_code} qaytardi."
+            else:
+                title, visible, scripts = extract_html_data(response.text)
                 if len(visible) >= 40:
                     return json.dumps({
                         "success": True,
@@ -849,123 +935,108 @@ async def fetch_notion_page(notion_url: str, max_chars: int = 30000) -> str:
                         "truncated": len(visible) > max_chars,
                         "contentLength": len(visible),
                     }, ensure_ascii=False, indent=2)
+
+                extracted = []
+                script_errors = 0
+                for script in scripts:
+                    script_text = script["text"]
+                    # Notion va Next.js odatda recordMap'ni JSON script ichida beradi.
+                    if not (
+                        script["type"] == "application/json"
+                        or script["id"] in {"__NEXT_DATA__", "__next_data"}
+                        or "recordMap" in script_text
+                    ):
+                        continue
+                    candidates = [script_text]
+                    # __NEXT_DATA__ va ayrim wrapper'lar JSON obyektni qo'shimcha matn bilan o'rashi mumkin.
+                    first = script_text.find("{")
+                    last = script_text.rfind("}")
+                    if first >= 0 and last > first:
+                        candidates.append(script_text[first:last + 1])
+                    parsed_json = None
+                    for candidate in candidates:
+                        try:
+                            parsed_json = json.loads(candidate)
+                            break
+                        except (json.JSONDecodeError, TypeError):
+                            continue
+                    if parsed_json is not None:
+                        extracted.extend(record_map_text(parsed_json))
+                    else:
+                        script_errors += 1
+
+                # Ba'zi Notion build'larida JSON scriptdan tashqari HTML ichida escaped recordMap bo'ladi.
+                if not extracted and "recordMap" in response.text:
+                    match = re.search(r'"recordMap"\s*:\s*(\{.*?\})\s*[,}]', response.text, re.S)
+                    if match:
+                        try:
+                            record_map = json.loads(match.group(1))
+                            blocks = record_map.get("block", {})
+                            for block_entry in blocks.values() if isinstance(blocks, dict) else []:
+                                block_value = block_entry.get("value", {}) if isinstance(block_entry, dict) else {}
+                                props = block_value.get("properties", {}) if isinstance(block_value, dict) else {}
+                                for prop_value in props.values() if isinstance(props, dict) else []:
+                                    # Fallback extractor handles Notion's nested rich-text arrays.
+                                    def walk_rich(item):
+                                        if isinstance(item, str):
+                                            extracted.append(item)
+                                        elif isinstance(item, list):
+                                            if item and isinstance(item[0], str):
+                                                extracted.append(item[0])
+                                            else:
+                                                for sub in item:
+                                                    walk_rich(sub)
+                                        elif isinstance(item, dict):
+                                            if isinstance(item.get("plain_text"), str):
+                                                extracted.append(item["plain_text"])
+                                            if isinstance(item.get("text"), dict):
+                                                walk_rich(item["text"].get("content"))
+                                    walk_rich(prop_value)
+                        except (json.JSONDecodeError, AttributeError, TypeError):
+                            pass
+
+                # Dublikat va bo'sh satrlarni olib tashlab, bloklar ko'rinishida chiqaramiz.
+                clean_lines = []
+                seen_lines = set()
+                for item in extracted:
+                    line = re.sub(r"\s+", " ", str(item)).strip()
+                    if line and line not in seen_lines:
+                        seen_lines.add(line)
+                        clean_lines.append(line)
+                json_content = "\n".join(clean_lines).strip()
+
+                if len(json_content) >= 20:
+                    content = json_content[:max_chars]
+                    return json.dumps({
+                        "success": True,
+                        "method": "notion_record_map_json",
+                        "url": current_url,
+                        "title": title,
+                        "content": content,
+                        "truncated": len(json_content) > max_chars,
+                        "contentLength": len(json_content),
+                        "htmlVisibleLength": len(visible),
+                    }, ensure_ascii=False, indent=2)
+
                 http_error = (
-                    "HTTP 200, lekin HTML ichida ko'rinadigan matn yetarli emas "
-                    f"({len(visible)} belgi)."
+                    "HTTP 200 olindi, ammo sahifa matni HTML yoki Notion JSON ichidan topilmadi. "
+                    f"HTML={len(response.content)} bayt, ko'rinadigan matn={len(visible)} belgi, "
+                    f"JSON scriptlar={len(scripts)}, JSON parse xatolari={script_errors}."
                 )
-            elif response is not None:
-                http_error = f"Public sahifa HTTP {response.status_code} qaytardi."
-            else:
-                http_error = "HTTP so'rovidan javob olinmadi."
     except Exception as exc:
         http_error = f"{type(exc).__name__}: {exc}"
 
-    # Notion SPA yoki HTTP orqali matn olinmagan holatlar uchun Chromium fallback.
-    try:
-        async with async_playwright() as p:
-            launch_options = {"headless": True}
-            executable = os.environ.get("PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH")
-            if executable:
-                launch_options["executable_path"] = executable
-            browser = await p.chromium.launch(**launch_options)
-            try:
-                context = await browser.new_context(
-                    viewport={"width": 1440, "height": 1100},
-                    device_scale_factor=1,
-                    locale="en-US",
-                    java_script_enabled=True,
-                )
-                page = await context.new_page()
-                page.set_default_timeout(10000)
-
-                async def guard_navigation(route):
-                    target = route.request.url
-                    if route.request.is_navigation_request() and not allowed_notion_url(target):
-                        await route.abort()
-                    else:
-                        await route.continue_()
-
-                await page.route("**/*", guard_navigation)
-                navigation_error = None
-                try:
-                    await page.goto(current_url, wait_until="domcontentloaded", timeout=20000)
-                except Exception as exc:
-                    navigation_error = f"{type(exc).__name__}: {exc}"
-
-                try:
-                    await page.wait_for_function(
-                        """() => {
-                            const body = document.body;
-                            const main = document.querySelector('main, [role="main"]');
-                            return !!body && (
-                                (main && main.innerText.trim().length > 40) ||
-                                body.innerText.trim().length > 40
-                            );
-                        }""",
-                        timeout=15000,
-                    )
-                except Exception:
-                    pass
-
-                # Notion uzun sahifalarda bloklarni scroll paytida yuklashi mumkin.
-                for _ in range(4):
-                    try:
-                        await page.evaluate(
-                            "() => window.scrollTo(0, document.body.scrollHeight)"
-                        )
-                        await page.wait_for_timeout(350)
-                    except Exception:
-                        break
-
-                title = await page.title()
-                final_url = page.url
-                if not allowed_notion_url(final_url):
-                    return json.dumps({
-                        "success": False,
-                        "url": final_url,
-                        "error": "Notion sahifasi ruxsat etilmagan manzilga yo'naltirdi.",
-                        "httpFallback": http_error,
-                    }, ensure_ascii=False, indent=2)
-
-                try:
-                    body_text = await page.locator("body").inner_text(timeout=5000)
-                except Exception as exc:
-                    body_text = ""
-                    navigation_error = navigation_error or f"{type(exc).__name__}: {exc}"
-
-                body_text = body_text.replace("\xa0", " ")
-                body_text = re.sub(r"[ \t]+\n", "\n", body_text)
-                body_text = re.sub(r"\n{3,}", "\n\n", body_text).strip()
-
-                if len(body_text) < 20:
-                    return json.dumps({
-                        "success": False,
-                        "url": final_url,
-                        "title": title,
-                        "error": "Public Notion sahifasidan matn olinmadi. Sahifa public ekanini tekshiring.",
-                        "httpFallback": http_error,
-                        "navigationError": navigation_error,
-                    }, ensure_ascii=False, indent=2)
-
-                return json.dumps({
-                    "success": True,
-                    "method": "chromium",
-                    "url": final_url,
-                    "title": title,
-                    "content": body_text[:max_chars],
-                    "truncated": len(body_text) > max_chars,
-                    "contentLength": len(body_text),
-                }, ensure_ascii=False, indent=2)
-            finally:
-                await browser.close()
-    except Exception as exc:
-        return json.dumps({
-            "success": False,
-            "url": current_url,
-            "error": "Notion public sahifasini o'qib bo'lmadi.",
-            "httpFallback": http_error,
-            "browserError": f"{type(exc).__name__}: {exc}",
-        }, ensure_ascii=False, indent=2)
+    # Render free instance xotirasini himoya qilish uchun Chromium ishga tushirilmaydi.
+    return json.dumps({
+        "success": False,
+        "url": current_url,
+        "error": "Notion sahifasi HTTP orqali olindi, lekin matn ajratib bo'lmadi.",
+        "details": http_error,
+        "hint": (
+            "Notion public page HTML formatini tekshirish kerak. "
+            "Server Chromium fallback'iga o'tmadi, shuning uchun instansiya qayta ishga tushmaydi."
+        ),
+    }, ensure_ascii=False, indent=2)
 
 
 # ---------------------------------------------------------------------------
