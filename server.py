@@ -1133,9 +1133,15 @@ async def fetch_notion_page(notion_url: str, max_chars: int = 30000) -> str:
                                     if not child_records and isinstance(child_data, dict):
                                         results = child_data.get("results", [])
                                         if isinstance(results, list):
-                                            for result in results:
-                                                if isinstance(result, dict) and isinstance(result.get("id"), str):
-                                                    child_records[result["id"]] = result
+                                            for index, result in enumerate(results):
+                                                if not isinstance(result, dict):
+                                                    continue
+                                                child_id = result.get("id")
+                                                # getRecordValues ko'pincha ID'ni qaytarmaydi; natija so'rov tartibida keladi.
+                                                if not isinstance(child_id, str) and index < len(batch):
+                                                    child_id = batch[index]
+                                                if isinstance(child_id, str):
+                                                    child_records[child_id] = result
 
                                     newly_added = {}
                                     for child_id, record in child_records.items():
