@@ -837,65 +837,80 @@ async def fetch_notion_page(notion_url: str, max_chars: int = 30000) -> str:
         return title, visible, parser.scripts
 
     def record_map_text(value) -> list[str]:
-        """Notion recordMap ichidagi bloklarning rich-text qiymatlarini tartib bilan yig'adi."""
+        """Notion recordMap bloklarini, jumladan nested toggle childlarini tartib bilan yig'adi."""
         found = []
-        seen = set()
+        seen_text = set()
+        visited_maps = set()
 
         def add(text):
             if not isinstance(text, str):
                 return
             text = html.unescape(text).replace("\xa0", " ").strip()
-            if text and text not in seen:
-                seen.add(text)
+            if text and text not in seen_text:
+                seen_text.add(text)
                 found.append(text)
+
+        def unwrap(entry):
+            current = entry
+            # Ayrim public API javoblarida value bir necha marta wrapper qilingan bo'ladi.
+            for _ in range(5):
+                if not isinstance(current, dict):
+                    break
+                nested = current.get("value")
+                if isinstance(nested, dict) and not any(k in current for k in ("properties", "content", "type")):
+                    current = nested
+                else:
+                    break
+            return current
 
         def rich_text(node):
             if isinstance(node, str):
                 add(node)
             elif isinstance(node, list):
-                # Notion rich text: [text, annotations] yoki oddiy nested list.
                 if node and isinstance(node[0], str):
                     add(node[0])
                 else:
                     for child in node:
                         rich_text(child)
             elif isinstance(node, dict):
-                plain = node.get("plain_text")
-                if isinstance(plain, str):
-                    add(plain)
-                text_obj = node.get("text")
-                if isinstance(text_obj, dict) and isinstance(text_obj.get("content"), str):
-                    add(text_obj["content"])
-                elif isinstance(text_obj, str):
-                    add(text_obj)
+                for key in ("plain_text", "text"):
+                    item = node.get(key)
+                    if isinstance(item, str):
+                        add(item)
+                    elif isinstance(item, dict):
+                        rich_text(item.get("content", item))
                 for key in ("title", "rich_text", "caption", "description"):
                     if key in node:
                         rich_text(node[key])
 
-        def find_record_maps(node, depth=0):
-            if depth > 30 or not isinstance(node, (dict, list)):
+        def collect_blocks(node, depth=0):
+            if depth > 40 or not isinstance(node, (dict, list)):
                 return
             if isinstance(node, dict):
                 record_map = node.get("recordMap")
                 if isinstance(record_map, dict):
-                    blocks = record_map.get("block", {})
-                    if isinstance(blocks, dict):
-                        for block_entry in blocks.values():
-                            block_value = block_entry.get("value", {}) if isinstance(block_entry, dict) else {}
-                            # Public API block entry ichida value yana {value, role} wrapper bo'lishi mumkin.
-                            if isinstance(block_value, dict) and isinstance(block_value.get("value"), dict):
-                                block_value = block_value["value"]
-                            props = block_value.get("properties", {}) if isinstance(block_value, dict) else {}
+                    marker = id(record_map)
+                    if marker not in visited_maps:
+                        visited_maps.add(marker)
+                        blocks = record_map.get("block", {})
+                        entries = blocks.values() if isinstance(blocks, dict) else (
+                            blocks if isinstance(blocks, list) else []
+                        )
+                        for entry in entries:
+                            block = unwrap(entry)
+                            if not isinstance(block, dict):
+                                continue
+                            props = block.get("properties", {})
                             if isinstance(props, dict):
                                 for prop_value in props.values():
                                     rich_text(prop_value)
                 for child in node.values():
-                    find_record_maps(child, depth + 1)
+                    collect_blocks(child, depth + 1)
             else:
                 for child in node:
-                    find_record_maps(child, depth + 1)
+                    collect_blocks(child, depth + 1)
 
-        find_record_maps(value)
+        collect_blocks(value)
         return found
 
     http_error = None
@@ -928,16 +943,7 @@ async def fetch_notion_page(notion_url: str, max_chars: int = 30000) -> str:
                 http_error = f"Public sahifa HTTP {response.status_code} qaytardi."
             else:
                 title, visible, scripts = extract_html_data(response.text)
-                if len(visible) >= 40:
-                    return json.dumps({
-                        "success": True,
-                        "method": "http_html",
-                        "url": current_url,
-                        "title": title,
-                        "content": visible[:max_chars],
-                        "truncated": len(visible) > max_chars,
-                        "contentLength": len(visible),
-                    }, ensure_ascii=False, indent=2)
+                # HTML ko'rinishi faqat sarlavha/bo'limlarni berishi mumkin; nested bloklar uchun API'ni ham tekshiramiz.
 
                 extracted = []
                 script_errors = 0
@@ -1064,6 +1070,93 @@ async def fetch_notion_page(notion_url: str, max_chars: int = 30000) -> str:
                             except ValueError:
                                 api_data = None
                             if api_data is not None:
+                                # loadCachedPageChunk ayrim sahifalarda faqat root bloklarni qaytaradi.
+                                # Toggle/accordion ichidagi child block ID'larni public getRecordValues orqali yuklaymiz.
+                                def block_entries(payload):
+                                    if not isinstance(payload, dict):
+                                        return {}
+                                    record_map = payload.get("recordMap", {})
+                                    blocks = record_map.get("block", {}) if isinstance(record_map, dict) else {}
+                                    return blocks if isinstance(blocks, dict) else {}
+
+                                def block_value(entry):
+                                    current = entry
+                                    for _ in range(5):
+                                        if not isinstance(current, dict):
+                                            return {}
+                                        nested = current.get("value")
+                                        if isinstance(nested, dict) and not any(
+                                            key in current for key in ("properties", "content", "type")
+                                        ):
+                                            current = nested
+                                        else:
+                                            return current
+                                    return current if isinstance(current, dict) else {}
+
+                                known_blocks = block_entries(api_data)
+                                pending_ids = []
+                                for entry in list(known_blocks.values()):
+                                    block = block_value(entry)
+                                    children = block.get("content", []) if isinstance(block, dict) else []
+                                    if isinstance(children, list):
+                                        pending_ids.extend(
+                                            child_id for child_id in children
+                                            if isinstance(child_id, str) and child_id not in known_blocks
+                                        )
+
+                                hydrated = set()
+                                for _ in range(8):
+                                    batch = [item for item in dict.fromkeys(pending_ids)
+                                             if item not in hydrated and item not in known_blocks][:100]
+                                    if not batch:
+                                        break
+                                    hydrated.update(batch)
+                                    try:
+                                        child_response = await client.post(
+                                            "https://www.notion.so/api/v3/getRecordValues",
+                                            json={"requests": [
+                                                {"id": child_id, "table": "block"} for child_id in batch
+                                            ]},
+                                            headers={
+                                                "Referer": current_url,
+                                                "Origin": "https://www.notion.so",
+                                                "Content-Type": "application/json",
+                                            },
+                                        )
+                                        if child_response.status_code != 200:
+                                            break
+                                        child_data = child_response.json()
+                                    except (httpx.HTTPError, ValueError):
+                                        break
+
+                                    child_records = block_entries(child_data)
+                                    if not child_records and isinstance(child_data, dict):
+                                        results = child_data.get("results", [])
+                                        if isinstance(results, list):
+                                            for result in results:
+                                                if isinstance(result, dict) and isinstance(result.get("id"), str):
+                                                    child_records[result["id"]] = result
+
+                                    newly_added = {}
+                                    for child_id, record in child_records.items():
+                                        if child_id not in known_blocks:
+                                            newly_added[child_id] = record
+                                    if not newly_added:
+                                        break
+                                    known_blocks.update(newly_added)
+                                    for record in newly_added.values():
+                                        block = block_value(record)
+                                        children = block.get("content", []) if isinstance(block, dict) else []
+                                        if isinstance(children, list):
+                                            pending_ids.extend(
+                                                child_id for child_id in children
+                                                if isinstance(child_id, str) and child_id not in known_blocks
+                                            )
+
+                                    # getRecordValues javobi recordMap wrapper'ida kelmasa ham, yagona map'ga birlashtiramiz.
+                                    if isinstance(api_data, dict):
+                                        api_data.setdefault("recordMap", {}).setdefault("block", {}).update(newly_added)
+
                                 api_lines = record_map_text(api_data)
                                 # Diagnostika: API qaytargan obyektning blok tuzilishini aniqlash.
                                 if not api_lines:
@@ -1113,6 +1206,17 @@ async def fetch_notion_page(notion_url: str, max_chars: int = 30000) -> str:
                                         "content": api_content[:max_chars],
                                         "truncated": len(api_content) > max_chars,
                                         "contentLength": len(api_content),
+                                    }, ensure_ascii=False, indent=2)
+
+                                if len(visible) >= 20:
+                                    return json.dumps({
+                                        "success": True,
+                                        "method": "http_html",
+                                        "url": current_url,
+                                        "title": title,
+                                        "content": visible[:max_chars],
+                                        "truncated": len(visible) > max_chars,
+                                        "contentLength": len(visible),
                                     }, ensure_ascii=False, indent=2)
                                 http_error += (
                                     f" Public API HTTP 200, lekin blok matni topilmadi "
