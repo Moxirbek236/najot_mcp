@@ -1112,10 +1112,14 @@ async def fetch_notion_page(notion_url: str, max_chars: int = 30000) -> str:
                                         break
                                     hydrated.update(batch)
                                     try:
+                                        # Notion deprecated getRecordValues for block hydration.
+                                        # syncRecordValues is the current endpoint used by notion-client;
+                                        # each block request must include version=-1 to fetch its latest value.
                                         child_response = await client.post(
-                                            "https://www.notion.so/api/v3/getRecordValues",
+                                            "https://www.notion.so/api/v3/syncRecordValues",
                                             json={"requests": [
-                                                {"id": child_id, "table": "block"} for child_id in batch
+                                                {"id": child_id, "table": "block", "version": -1}
+                                                for child_id in batch
                                             ]},
                                             headers={
                                                 "Referer": current_url,
@@ -1124,9 +1128,15 @@ async def fetch_notion_page(notion_url: str, max_chars: int = 30000) -> str:
                                             },
                                         )
                                         if child_response.status_code != 200:
+                                            logger.warning(
+                                                "Notion syncRecordValues failed: status=%s body=%s",
+                                                child_response.status_code,
+                                                child_response.text[:1000],
+                                            )
                                             break
                                         child_data = child_response.json()
-                                    except (httpx.HTTPError, ValueError):
+                                    except (httpx.HTTPError, ValueError) as exc:
+                                        logger.warning("Notion child block hydration failed: %s", exc)
                                         break
 
                                     child_records = block_entries(child_data)
