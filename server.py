@@ -822,685 +822,184 @@ async def screenshot_notion_page(notion_url: str, full_page: bool = True, wait_m
             await browser.close()
 
 
+def _notion_page_id(notion_url: str) -> str:
+    slug = urlparse(notion_url).path.rstrip("/").split("/")[-1]
+    match = re.search(r"([0-9a-fA-F]{32})$", slug)
+    if not match:
+        raise ValueError("Notion URL oxirida 32 belgili page ID topilmadi.")
+    raw = match.group(1).lower()
+    return f"{raw[:8]}-{raw[8:12]}-{raw[12:16]}-{raw[16:20]}-{raw[20:]}"
+
+
+def _notion_unwrap(entry):
+    current = entry
+    for _ in range(8):
+        if isinstance(current, dict) and isinstance(current.get("value"), dict) and not any(k in current for k in ("properties", "content", "type")):
+            current = current["value"]
+        else:
+            break
+    return current if isinstance(current, dict) else {}
+
+
+def _notion_rich_text(value) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        if value and isinstance(value[0], str):
+            return value[0]
+        return "".join(_notion_rich_text(x) for x in value)
+    if isinstance(value, dict):
+        text_value = value.get("plain_text") or (value.get("text") or {}).get("content") or value.get("content") or ""
+        annotations = value.get("annotations") or {}
+        if annotations.get("bold"):
+            text_value = f"**{text_value}**"
+        if annotations.get("italic"):
+            text_value = f"*{text_value}*"
+        if annotations.get("code"):
+            text_value = f"<code>{text_value}</code>"
+        href = value.get("href") or (value.get("text") or {}).get("link", {}).get("url")
+        if href:
+            text_value = f"[{text_value}]({href})"
+        return str(text_value)
+    return ""
+
+
+def _notion_block_text(block: dict) -> str:
+    props = block.get("properties") or {}
+    kind = block.get("type") or "block"
+    value = _notion_rich_text(props.get("title") or props.get("rich_text") or props.get("caption"))
+    if not value:
+        typed = block.get(kind) or {}
+        value = _notion_rich_text(typed.get("rich_text") or typed.get("title") or typed.get("caption"))
+    return re.sub(r"\s+", " ", value).strip()
+
+
 @mcp.tool(annotations=_RO)
-async def fetch_notion_page(notion_url: str, max_chars: int = 30000) -> str:
-    """
-    Public Notion sahifasini HTTP orqali o'qiydi.
-    HTML ko'rinadigan matni va Notion'ning serverga joylangan recordMap JSON ma'lumotlarini tahlil qiladi.
-    Render'da xotira sarflaydigan Chromium fallback ishlatilmaydi.
-    """
-    def allowed_notion_url(value: str) -> bool:
-        try:
-            parsed_url = urlparse(value)
-            hostname = (parsed_url.hostname or "").lower().rstrip(".")
-            port = parsed_url.port
-        except (TypeError, ValueError):
-            return False
-        allowed_host = (
-            hostname == "app.notion.com"
-            or hostname == "notion.so" or hostname.endswith(".notion.so")
-            or hostname == "notion.site" or hostname.endswith(".notion.site")
-        )
-        return (
-            parsed_url.scheme == "https"
-            and allowed_host
-            and not parsed_url.username
-            and not parsed_url.password
-            and port in (None, 443)
-        )
-
-    if not allowed_notion_url(notion_url):
-        raise ValueError(
-            "Faqat HTTPS app.notion.com, notion.so va notion.site URL'lari qabul qilinadi."
-        )
-
-    try:
-        max_chars = max(1000, min(int(max_chars), 100000))
-    except (TypeError, ValueError):
-        max_chars = 30000
-
-    headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-            "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-        ),
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        "Accept-Language": "en-US,en;q=0.9,uz;q=0.8",
-        "Cache-Control": "no-cache",
-    }
-
-    def extract_html_data(source: str) -> tuple[str, str, list[str]]:
-        """HTML ko'rinadigan matni, title va JSON scriptlarini ajratadi."""
-        from html.parser import HTMLParser
-
-        class NotionHTMLParser(HTMLParser):
-            BLOCK_TAGS = {
-                "address", "article", "aside", "blockquote", "br", "dd", "div",
-                "dl", "dt", "fieldset", "figcaption", "figure", "footer", "form",
-                "h1", "h2", "h3", "h4", "h5", "h6", "header", "hr", "li",
-                "main", "nav", "ol", "p", "pre", "section", "table", "td",
-                "th", "tr", "ul",
-            }
-            SKIP_TAGS = {"style", "noscript", "svg", "template"}
-
-            def __init__(self):
-                super().__init__(convert_charrefs=True)
-                self.parts = []
-                self.title_parts = []
-                self.scripts = []
-                self.current_script = None
-                self.skip_stack = []
-                self.in_title = False
-
-            def handle_starttag(self, tag, attrs):
-                tag = tag.lower()
-                attrs = dict(attrs)
-                if tag == "script":
-                    self.current_script = {
-                        "id": attrs.get("id", ""),
-                        "type": attrs.get("type", ""),
-                        "parts": [],
-                    }
-                    return
-                if tag in self.SKIP_TAGS:
-                    self.skip_stack.append(tag)
-                    return
-                if self.skip_stack:
-                    return
-                if tag == "title":
-                    self.in_title = True
-                if tag in self.BLOCK_TAGS:
-                    self.parts.append("\n")
-
-            def handle_endtag(self, tag):
-                tag = tag.lower()
-                if tag == "script" and self.current_script is not None:
-                    script_text = "".join(self.current_script["parts"]).strip()
-                    if script_text:
-                        self.scripts.append({
-                            "id": self.current_script["id"],
-                            "type": self.current_script["type"],
-                            "text": script_text,
-                        })
-                    self.current_script = None
-                    return
-                if self.skip_stack:
-                    if tag == self.skip_stack[-1]:
-                        self.skip_stack.pop()
-                    return
-                if tag == "title":
-                    self.in_title = False
-                if tag in self.BLOCK_TAGS:
-                    self.parts.append("\n")
-
-            def handle_data(self, data):
-                if self.current_script is not None:
-                    self.current_script["parts"].append(data)
-                    return
-                if self.skip_stack:
-                    return
-                if self.in_title:
-                    self.title_parts.append(data)
-                else:
-                    self.parts.append(data)
-
-        parser = NotionHTMLParser()
-        try:
-            parser.feed(source)
-            parser.close()
-        except Exception:
-            pass
-
-        title = re.sub(r"\s+", " ", html.unescape(" ".join(parser.title_parts))).strip()
-        visible = html.unescape("".join(parser.parts)).replace("\xa0", " ")
-        visible = re.sub(r"[ \t\f\v]+", " ", visible)
-        visible = re.sub(r" *\n *", "\n", visible)
-        visible = re.sub(r"\n{3,}", "\n\n", visible).strip()
-        return title, visible, parser.scripts
-
-    def record_map_text(value) -> list[str]:
-        """Notion recordMap bloklarini, jumladan nested toggle childlarini tartib bilan yig'adi."""
-        found = []
-        seen_text = set()
-        visited_maps = set()
-
-        def add(text):
-            if not isinstance(text, str):
-                return
-            text = html.unescape(text).replace("\xa0", " ").strip()
-            if text and text not in seen_text:
-                seen_text.add(text)
-                found.append(text)
-
-        def unwrap(entry):
-            current = entry
-            # Ayrim public API javoblarida value bir necha marta wrapper qilingan bo'ladi.
-            for _ in range(5):
-                if not isinstance(current, dict):
-                    break
-                nested = current.get("value")
-                if isinstance(nested, dict) and not any(k in current for k in ("properties", "content", "type")):
-                    current = nested
-                else:
-                    break
-            return current
-
-        def rich_text(node):
-            if isinstance(node, str):
-                add(node)
-            elif isinstance(node, list):
-                if node and isinstance(node[0], str):
-                    add(node[0])
-                else:
-                    for child in node:
-                        rich_text(child)
-            elif isinstance(node, dict):
-                for key in ("plain_text", "text"):
-                    item = node.get(key)
-                    if isinstance(item, str):
-                        add(item)
-                    elif isinstance(item, dict):
-                        rich_text(item.get("content", item))
-                for key in ("title", "rich_text", "caption", "description"):
-                    if key in node:
-                        rich_text(node[key])
-
-        def collect_blocks(node, depth=0):
-            if depth > 40 or not isinstance(node, (dict, list)):
-                return
-            if isinstance(node, dict):
-                record_map = node.get("recordMap")
-                if isinstance(record_map, dict):
-                    marker = id(record_map)
-                    if marker not in visited_maps:
-                        visited_maps.add(marker)
-                        blocks = record_map.get("block", {})
-                        entries = blocks.values() if isinstance(blocks, dict) else (
-                            blocks if isinstance(blocks, list) else []
-                        )
-                        for entry in entries:
-                            block = unwrap(entry)
-                            if not isinstance(block, dict):
-                                continue
-                            props = block.get("properties", {})
-                            if isinstance(props, dict):
-                                for prop_value in props.values():
-                                    rich_text(prop_value)
-                for child in node.values():
-                    collect_blocks(child, depth + 1)
-            else:
-                for child in node:
-                    collect_blocks(child, depth + 1)
-
-        collect_blocks(value)
-        return found
-
-    http_error = None
-    current_url = notion_url
-    try:
-        async with httpx.AsyncClient(
-            timeout=httpx.Timeout(18.0, connect=7.0, read=15.0),
-            follow_redirects=False,
-            headers=headers,
-            limits=httpx.Limits(max_connections=4, max_keepalive_connections=2),
-        ) as client:
+async def fetch_notion_page(notion_url: str, max_chars: int = 30000, format: str = "markdown_tree", offset: int = 0) -> str:
+    """Public Notion sahifasini chunk pagination va recursive child hydration bilan o'qiydi."""
+    parsed = urlparse(notion_url)
+    host = (parsed.hostname or "").lower()
+    allowed = host == "app.notion.com" or host == "notion.so" or host.endswith(".notion.so") or host == "notion.site" or host.endswith(".notion.site")
+    if parsed.scheme != "https" or not allowed or parsed.username or parsed.password or parsed.port not in (None, 443):
+        raise ValueError("Faqat HTTPS Notion public URL'lari qabul qilinadi.")
+    if format not in ("markdown_tree", "json"):
+        raise ValueError("format faqat markdown_tree yoki json bo'lishi mumkin.")
+    max_chars, offset = max(1000, min(int(max_chars), 500000)), max(0, int(offset))
+    page_id = _notion_page_id(notion_url)
+    headers = {"User-Agent": "Mozilla/5.0 Chrome/131.0.0.0 Safari/537.36", "Referer": notion_url,
+               "Origin": "https://www.notion.so", "Content-Type": "application/json"}
+    blocks = {}
+    async with httpx.AsyncClient(timeout=httpx.Timeout(35, connect=10), headers=headers) as client:
+        cursor, chunk_number, seen = {"stack": []}, 0, set()
+        while True:
+            payload = {"pageId": page_id, "limit": 100, "chunkNumber": chunk_number, "cursor": cursor, "verticalColumns": False}
             response = None
-            for _ in range(8):
-                response = await client.get(current_url)
-                if response.status_code not in (301, 302, 303, 307, 308):
-                    break
-                location = response.headers.get("location")
-                if not location:
-                    break
-                next_url = str(httpx.URL(current_url).join(location))
-                if not allowed_notion_url(next_url):
-                    raise ValueError(
-                        f"Notion ruxsat etilmagan hostga yo'naltirdi: {urlparse(next_url).hostname}"
-                    )
-                current_url = next_url
-
+            for endpoint in ("loadPageChunk", "loadCachedPageChunkV2", "loadCachedPageChunk"):
+                try:
+                    candidate = await client.post(f"https://www.notion.so/api/v3/{endpoint}", json=payload)
+                    if candidate.status_code == 200:
+                        response = candidate
+                        break
+                except httpx.HTTPError:
+                    pass
             if response is None:
-                http_error = "HTTP so'rovidan javob olinmadi."
-            elif response.status_code != 200:
-                http_error = f"Public sahifa HTTP {response.status_code} qaytardi."
+                raise RuntimeError("Notion public API chunk yuklashda xato.")
+            data = response.json()
+            for block_id, entry in ((data.get("recordMap") or {}).get("block") or {}).items():
+                blocks[block_id] = _notion_unwrap(entry)
+            more = bool(data.get("hasMore") or data.get("has_more"))
+            next_cursor = data.get("cursor") or data.get("nextCursor") or {}
+            if not more and not (isinstance(next_cursor, dict) and next_cursor.get("stack")):
+                break
+            marker = json.dumps(next_cursor, sort_keys=True)
+            if marker in seen:
+                break
+            seen.add(marker)
+            cursor, chunk_number = next_cursor, chunk_number + 1
+            if chunk_number > 500:
+                raise RuntimeError("Notion pagination xavfsizlik limiti tugadi.")
+
+        pending = []
+        for block in blocks.values():
+            pending.extend(x for x in (block.get("content") or []) if isinstance(x, str))
+        visited = set()
+        while pending:
+            batch = list(dict.fromkeys(x for x in pending if x not in visited and x not in blocks))[:100]
+            pending = []
+            if not batch:
+                break
+            visited.update(batch)
+            child_response = await client.post("https://www.notion.so/api/v3/syncRecordValues",
+                json={"requests": [{"id": x, "table": "block", "version": -1} for x in batch]})
+            if child_response.status_code != 200:
+                child_response = await client.post("https://www.notion.so/api/v3/getRecordValues",
+                    json={"requests": [{"id": x, "table": "block"} for x in batch]})
+            if child_response.status_code != 200:
+                continue
+            child_data = child_response.json()
+            child_map = (child_data.get("recordMap") or {}).get("block") or {}
+            if not child_map:
+                for index, entry in enumerate(child_data.get("results") or []):
+                    if index < len(batch):
+                        child_map[batch[index]] = entry
+            for block_id, entry in child_map.items():
+                block = _notion_unwrap(entry)
+                blocks[block_id] = block
+                pending.extend(x for x in (block.get("content") or []) if isinstance(x, str) and x not in visited and x not in blocks)
+
+    root = blocks.get(page_id) or {}
+    root_ids = root.get("content") or [x for x in blocks if x != page_id]
+    rendered = set()
+    def build(block_id, depth=0):
+        if depth > 12 or block_id in rendered:
+            return {"id": block_id, "type": "cycle_or_depth_limit", "text": "", "children": []}
+        rendered.add(block_id)
+        block = blocks.get(block_id) or {}
+        children = block.get("content") or []
+        return {"id": block_id, "type": block.get("type") or "block", "text": _notion_block_text(block),
+                "children": [build(x, depth + 1) for x in children if isinstance(x, str)] if isinstance(children, list) else []}
+    tree = [build(x) for x in root_ids if isinstance(x, str)]
+    lines = []
+    def emit(nodes, depth=0):
+        for node in nodes:
+            kind, value = node["type"], node["text"]
+            indent = "  " * depth
+            if "toggle" in kind:
+                line = f"{indent}▸ {value}"
+            elif kind in ("bulleted_list", "bulleted_list_item"):
+                line = f"{indent}- {value}"
+            elif kind in ("numbered_list", "numbered_list_item"):
+                line = f"{indent}1. {value}"
+            elif kind == "code":
+                line = f"{indent}CODE[{(blocks.get(node['id'], {}).get('properties') or {}).get('language', 'text')}]: {value}"
             else:
-                title, visible, scripts = extract_html_data(response.text)
-                # HTML ko'rinishi faqat sarlavha/bo'limlarni berishi mumkin; nested bloklar uchun API'ni ham tekshiramiz.
-
-                extracted = []
-                script_errors = 0
-                for script in scripts:
-                    script_text = script["text"]
-                    # Notion va Next.js odatda recordMap'ni JSON script ichida beradi.
-                    if not (
-                        script["type"] == "application/json"
-                        or script["id"] in {"__NEXT_DATA__", "__next_data"}
-                        or "recordMap" in script_text
-                    ):
-                        continue
-                    candidates = [script_text]
-                    # __NEXT_DATA__ va ayrim wrapper'lar JSON obyektni qo'shimcha matn bilan o'rashi mumkin.
-                    first = script_text.find("{")
-                    last = script_text.rfind("}")
-                    if first >= 0 and last > first:
-                        candidates.append(script_text[first:last + 1])
-                    parsed_json = None
-                    for candidate in candidates:
-                        try:
-                            parsed_json = json.loads(candidate)
-                            break
-                        except (json.JSONDecodeError, TypeError):
-                            continue
-                    if parsed_json is not None:
-                        extracted.extend(record_map_text(parsed_json))
-                    else:
-                        script_errors += 1
-
-                # Ba'zi Notion build'larida JSON scriptdan tashqari HTML ichida escaped recordMap bo'ladi.
-                if not extracted and "recordMap" in response.text:
-                    match = re.search(r'"recordMap"\s*:\s*(\{.*?\})\s*[,}]', response.text, re.S)
-                    if match:
-                        try:
-                            record_map = json.loads(match.group(1))
-                            blocks = record_map.get("block", {})
-                            for block_entry in blocks.values() if isinstance(blocks, dict) else []:
-                                block_value = block_entry.get("value", {}) if isinstance(block_entry, dict) else {}
-                                props = block_value.get("properties", {}) if isinstance(block_value, dict) else {}
-                                for prop_value in props.values() if isinstance(props, dict) else []:
-                                    # Fallback extractor handles Notion's nested rich-text arrays.
-                                    def walk_rich(item):
-                                        if isinstance(item, str):
-                                            extracted.append(item)
-                                        elif isinstance(item, list):
-                                            if item and isinstance(item[0], str):
-                                                extracted.append(item[0])
-                                            else:
-                                                for sub in item:
-                                                    walk_rich(sub)
-                                        elif isinstance(item, dict):
-                                            if isinstance(item.get("plain_text"), str):
-                                                extracted.append(item["plain_text"])
-                                            if isinstance(item.get("text"), dict):
-                                                walk_rich(item["text"].get("content"))
-                                    walk_rich(prop_value)
-                        except (json.JSONDecodeError, AttributeError, TypeError):
-                            pass
-
-                # Dublikat va bo'sh satrlarni olib tashlab, bloklar ko'rinishida chiqaramiz.
-                clean_lines = []
-                seen_lines = set()
-                for item in extracted:
-                    line = re.sub(r"\s+", " ", str(item)).strip()
-                    if line and line not in seen_lines:
-                        seen_lines.add(line)
-                        clean_lines.append(line)
-                json_content = "\n".join(clean_lines).strip()
-
-                if len(json_content) >= 20:
-                    content = json_content[:max_chars]
-                    return json.dumps({
-                        "success": True,
-                        "method": "notion_record_map_json",
-                        "url": current_url,
-                        "title": title,
-                        "content": content,
-                        "truncated": len(json_content) > max_chars,
-                        "contentLength": len(json_content),
-                        "htmlVisibleLength": len(visible),
-                    }, ensure_ascii=False, indent=2)
-
-                http_error = (
-                    "HTTP 200 olindi, ammo sahifa matni HTML yoki Notion JSON ichidan topilmadi. "
-                    f"HTML={len(response.content)} bayt, ko'rinadigan matn={len(visible)} belgi, "
-                    f"JSON scriptlar={len(scripts)}, JSON parse xatolari={script_errors}."
-                )
-
-                # Public Notion sahifalarida kontent ba'zan HTML'ga emas,
-                # loadCachedPageChunk endpoint javobiga joylanadi.
-                page_match = re.search(
-                    r"([0-9a-fA-F]{32})(?:[?#/]|$)",
-                    urlparse(current_url).path.rstrip("/").split("/")[-1],
-                )
-                page_id = None
-                if page_match:
-                    raw_page_id = page_match.group(1).lower()
-                    # Notion API pageId qiymatini UUID formatida kutadi.
-                    page_id = (
-                        f"{raw_page_id[:8]}-{raw_page_id[8:12]}-{raw_page_id[12:16]}-"
-                        f"{raw_page_id[16:20]}-{raw_page_id[20:]}"
-                    )
-                if page_id:
-                    try:
-                        api_response = await client.post(
-                            "https://www.notion.so/api/v3/loadCachedPageChunk",
-                            json={
-                                "pageId": page_id,
-                                "limit": 100,
-                                "chunkNumber": 0,
-                                "cursor": {"stack": []},
-                                "verticalColumns": False,
-                            },
-                            headers={
-                                "Referer": current_url,
-                                "Origin": "https://www.notion.so",
-                                "Content-Type": "application/json",
-                            },
-                        )
-                        if api_response.status_code == 200:
-                            try:
-                                api_data = api_response.json()
-                            except ValueError:
-                                api_data = None
-                            if api_data is not None:
-                                # loadCachedPageChunk ayrim sahifalarda faqat root bloklarni qaytaradi.
-                                # Toggle/accordion ichidagi child block ID'larni public getRecordValues orqali yuklaymiz.
-                                def block_entries(payload):
-                                    if not isinstance(payload, dict):
-                                        return {}
-                                    record_map = payload.get("recordMap", {})
-                                    blocks = record_map.get("block", {}) if isinstance(record_map, dict) else {}
-                                    return blocks if isinstance(blocks, dict) else {}
-
-                                def block_value(entry):
-                                    current = entry
-                                    for _ in range(5):
-                                        if not isinstance(current, dict):
-                                            return {}
-                                        nested = current.get("value")
-                                        if isinstance(nested, dict) and not any(
-                                            key in current for key in ("properties", "content", "type")
-                                        ):
-                                            current = nested
-                                        else:
-                                            return current
-                                    return current if isinstance(current, dict) else {}
-
-                                known_blocks = block_entries(api_data)
-                                pending_ids = []
-                                for entry in list(known_blocks.values()):
-                                    block = block_value(entry)
-                                    children = block.get("content", []) if isinstance(block, dict) else []
-                                    if isinstance(children, list):
-                                        pending_ids.extend(
-                                            child_id for child_id in children
-                                            if isinstance(child_id, str) and child_id not in known_blocks
-                                        )
-
-                                hydrated = set()
-                                for _ in range(8):
-                                    batch = [item for item in dict.fromkeys(pending_ids)
-                                             if item not in hydrated and item not in known_blocks][:100]
-                                    if not batch:
-                                        break
-                                    hydrated.update(batch)
-                                    try:
-                                        # Notion deprecated getRecordValues for block hydration.
-                                        # syncRecordValues is the current endpoint used by notion-client;
-                                        # each block request must include version=-1 to fetch its latest value.
-                                        child_response = await client.post(
-                                            "https://www.notion.so/api/v3/syncRecordValues",
-                                            json={"requests": [
-                                                {"id": child_id, "table": "block", "version": -1}
-                                                for child_id in batch
-                                            ]},
-                                            headers={
-                                                "Referer": current_url,
-                                                "Origin": "https://www.notion.so",
-                                                "Content-Type": "application/json",
-                                            },
-                                        )
-                                        if child_response.status_code != 200:
-                                            logger.warning(
-                                                "Notion syncRecordValues failed: status=%s body=%s",
-                                                child_response.status_code,
-                                                child_response.text[:1000],
-                                            )
-                                            break
-                                        child_data = child_response.json()
-                                    except (httpx.HTTPError, ValueError) as exc:
-                                        logger.warning("Notion child block hydration failed: %s", exc)
-                                        break
-
-                                    child_records = block_entries(child_data)
-                                    if not child_records and isinstance(child_data, dict):
-                                        results = child_data.get("results", [])
-                                        if isinstance(results, list):
-                                            for index, result in enumerate(results):
-                                                if not isinstance(result, dict):
-                                                    continue
-                                                child_id = result.get("id")
-                                                # getRecordValues ko'pincha ID'ni qaytarmaydi; natija so'rov tartibida keladi.
-                                                if not isinstance(child_id, str) and index < len(batch):
-                                                    child_id = batch[index]
-                                                if isinstance(child_id, str):
-                                                    child_records[child_id] = result
-
-                                    newly_added = {}
-                                    for child_id, record in child_records.items():
-                                        if child_id not in known_blocks:
-                                            newly_added[child_id] = record
-                                    if not newly_added:
-                                        break
-                                    known_blocks.update(newly_added)
-                                    for record in newly_added.values():
-                                        block = block_value(record)
-                                        children = block.get("content", []) if isinstance(block, dict) else []
-                                        if isinstance(children, list):
-                                            pending_ids.extend(
-                                                child_id for child_id in children
-                                                if isinstance(child_id, str) and child_id not in known_blocks
-                                            )
-
-                                    # getRecordValues javobi recordMap wrapper'ida kelmasa ham, yagona map'ga birlashtiramiz.
-                                    if isinstance(api_data, dict):
-                                        api_data.setdefault("recordMap", {}).setdefault("block", {}).update(newly_added)
-
-                                api_lines = record_map_text(api_data)
-                                # Diagnostika: API qaytargan obyektning blok tuzilishini aniqlash.
-                                if not api_lines:
-                                    def inspect_shape(node, depth=0):
-                                        if depth > 5 or not isinstance(node, (dict, list)):
-                                            return []
-                                        found_shapes = []
-                                        if isinstance(node, dict):
-                                            if "block" in node:
-                                                block_node = node.get("block")
-                                                block_count = len(block_node) if isinstance(block_node, (dict, list)) else -1
-                                                sample = next(iter(block_node.values()), {}) if isinstance(block_node, dict) and block_node else {}
-                                                sample_value = sample.get("value", {}) if isinstance(sample, dict) else {}
-                                                sample_props = sample_value.get("properties", {}) if isinstance(sample_value, dict) else {}
-                                                found_shapes.append({
-                                                    "pathDepth": depth,
-                                                    "blockCount": block_count,
-                                                    "sampleKeys": list(sample.keys())[:12] if isinstance(sample, dict) else [],
-                                                    "valueKeys": list(sample_value.keys())[:12] if isinstance(sample_value, dict) else [],
-                                                    "propertyKeys": list(sample_props.keys())[:12] if isinstance(sample_props, dict) else [],
-                                                })
-                                            for child in node.values():
-                                                found_shapes.extend(inspect_shape(child, depth + 1))
-                                        else:
-                                            for child in node[:10]:
-                                                found_shapes.extend(inspect_shape(child, depth + 1))
-                                        return found_shapes[:8]
-                                    http_error += (
-                                        " API JSON top-level keys="
-                                        + str(list(api_data.keys())[:20] if isinstance(api_data, dict) else type(api_data).__name__)
-                                        + "; shape=" + json.dumps(inspect_shape(api_data), ensure_ascii=False)[:1800]
-                                    )
-                                api_clean = []
-                                api_seen = set()
-                                for item in api_lines:
-                                    line = re.sub(r"\s+", " ", str(item)).strip()
-                                    if line and line not in api_seen:
-                                        api_seen.add(line)
-                                        api_clean.append(line)
-                                api_content = "\n".join(api_clean).strip()
-                                if len(api_content) >= 20:
-                                    return json.dumps({
-                                        "success": True,
-                                        "method": "notion_public_api",
-                                        "url": current_url,
-                                        "title": title,
-                                        "content": api_content[:max_chars],
-                                        "truncated": len(api_content) > max_chars,
-                                        "contentLength": len(api_content),
-                                    }, ensure_ascii=False, indent=2)
-
-                                if len(visible) >= 20:
-                                    return json.dumps({
-                                        "success": True,
-                                        "method": "http_html",
-                                        "url": current_url,
-                                        "title": title,
-                                        "content": visible[:max_chars],
-                                        "truncated": len(visible) > max_chars,
-                                        "contentLength": len(visible),
-                                    }, ensure_ascii=False, indent=2)
-                                http_error += (
-                                    f" Public API HTTP 200, lekin blok matni topilmadi "
-                                    f"(javob={len(api_response.content)} bayt)."
-                                )
-                        else:
-                            # HTTP xatosining qisqa javob tanasini diagnostika uchun ko'rsatamiz.
-                            api_error_body = " ".join((api_response.text or "").split())[:600]
-                            http_error += (
-                                f" Public API HTTP {api_response.status_code}; "
-                                f"javob: {api_error_body or '[empty body]'}."
-                            )
-                    except Exception as api_exc:
-                        http_error += f" Public API: {type(api_exc).__name__}: {api_exc}."
-    except Exception as exc:
-        http_error = f"{type(exc).__name__}: {exc}"
-
-    # Render free instance xotirasini himoya qilish uchun Chromium ishga tushirilmaydi.
-    return json.dumps({
-        "success": False,
-        "url": current_url,
-        "error": "Notion sahifasi HTTP orqali olindi, lekin matn ajratib bo'lmadi.",
-        "details": http_error,
-        "hint": (
-            "Notion public page HTML formatini tekshirish kerak. "
-            "Server Chromium fallback'iga o'tmadi, shuning uchun instansiya qayta ishga tushmaydi."
-        ),
-    }, ensure_ascii=False, indent=2)
+                line = f"{indent}{value}" if value else ""
+            if line:
+                lines.append(line)
+            emit(node["children"], depth + 1)
+    emit(tree)
+    content = "\n".join(lines).strip()
+    total = len(content)
+    returned = content[offset:offset + max_chars]
+    next_offset = offset + len(returned) if offset + len(returned) < total else None
+    result = {"success": True, "method": "notion_public_api_recursive", "url": notion_url,
+              "format": format, "content": returned, "total_chars": total, "returned_chars": len(returned),
+              "next_offset": next_offset, "truncated": next_offset is not None}
+    if format == "json":
+        result["tree"] = tree
+    return json.dumps(result, ensure_ascii=False, indent=2)
 
 
-# ---------------------------------------------------------------------------
-# HTTP (server) rejimi: admin sahifa, himoya qatlami, ishga tushirish
-# ---------------------------------------------------------------------------
-_FAILS: dict[str, list[float]] = {}
-
-
-def _locked(ip: str) -> bool:
-    now = time.time()
-    recent = [t for t in _FAILS.get(ip, []) if now - t < 900]
-    _FAILS[ip] = recent
-    return len(recent) >= 5  # 15 daqiqada 5 ta noto'g'ri urinishdan keyin qulf
-
-
-def _jwt_exp(tok: str) -> int | None:
-    try:
-        payload = tok.split(".")[1]
-        payload += "=" * (-len(payload) % 4)
-        return int(json.loads(base64.urlsafe_b64decode(payload))["exp"])
-    except Exception:  # noqa: BLE001
-        return None
-
-
-_FORM = """<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Najot MCP admin</title>
-<body style="font-family:system-ui;max-width:640px;margin:40px auto;padding:0 16px">
-<h2>ERP tokenini yangilash</h2>
-<p>Token ~24 soatda eskiradi. ERP ga kiring, F12 &rarr; Network &rarr; so'rov &rarr; <code>authorization</code> dagi
-<b>Bearer</b>dan keyingi matnni joylang.</p>
-<form method="post">
-<p><label>Admin kaliti<br><input type="password" name="admin_key" style="width:100%" required></label></p>
-<p><label>ERP access token<br><textarea name="token" rows="6" style="width:100%" required></textarea></label></p>
-<button type="submit">Saqlash va tekshirish</button></form>
-<p>@@MSG@@</p></body>"""
-
-
-def _page(msg: str = "") -> str:
-    return _FORM.replace("@@MSG@@", msg)
-
-
-if TRANSPORT == "http":
-    from starlette.requests import Request
-    from starlette.responses import HTMLResponse, PlainTextResponse
-
-    @mcp.custom_route("/healthz", methods=["GET"])
-    async def healthz(request: Request):
-        return PlainTextResponse("ok")
-
-    @mcp.custom_route(f"/{SECRET}/admin", methods=["GET", "POST"])
-    async def admin(request: Request):
-        if request.method == "GET":
-            return HTMLResponse(_page(), headers={"Cache-Control": "no-store"})
-        ip = request.client.host if request.client else "?"
-        if _locked(ip):
-            return HTMLResponse(_page("Juda ko'p urinish. 15 daqiqadan keyin qayta urinib ko'ring."), 429)
-        form = parse_qs((await request.body()).decode("utf-8", "replace"))
-        key = (form.get("admin_key") or [""])[0]
-        if not hmac.compare_digest(key.encode(), ADMIN_KEY.encode()):
-            _FAILS.setdefault(ip, []).append(time.time())
-            return HTMLResponse(_page("Admin kaliti noto'g'ri."), 403)
-        token = (form.get("token") or [""])[0].strip()
-        if token.lower().startswith("bearer "):
-            token = token[7:].strip()
-        if token.count(".") != 2 or len(token) < 100:
-            return HTMLResponse(_page("Bu JWT token ko'rinishida emas."), 400)
-        STATE_DIR.mkdir(parents=True, exist_ok=True)
-        TOKEN_FILE.write_text(token, encoding="utf-8")
-        try:
-            os.chmod(TOKEN_FILE, 0o600)
-        except OSError:
-            pass
-        exp = _jwt_exp(token)
-        exp_txt = datetime.fromtimestamp(exp, timezone.utc).strftime("%Y-%m-%d %H:%M UTC") if exp else "noma'lum"
-        try:
-            r = await _get(f"{API_PREFIX}/profile")
-            check = "ERP tekshiruvi: OK" if r.status_code == 200 else f"ERP tekshiruvi: HTTP {r.status_code}"
-        except Exception as e:  # noqa: BLE001
-            check = f"ERP ga ulanib bo'lmadi: {type(e).__name__}"
-        return HTMLResponse(_page(html.escape(f"Saqlandi. Token muddati: {exp_txt}. {check}")),
-                            headers={"Cache-Control": "no-store"})
-
-
-class Guard:
-    """Maxfiy yo'l (/<MCP_SECRET>/...) va /healthz dan boshqa hamma narsaga 404 beradi."""
-
-    def __init__(self, app):
-        self.app = app
-
-    async def _reply(self, send, status: int, body: bytes):
-        await send({"type": "http.response.start", "status": status,
-                    "headers": [(b"content-type", b"text/plain; charset=utf-8")]})
-        await send({"type": "http.response.body", "body": body})
-
-    async def __call__(self, scope, receive, send):
-        if scope["type"] == "lifespan":
-            return await self.app(scope, receive, send)
-        if scope["type"] != "http":
-            return
-        path = scope["path"]
-        seg = path.split("/")[1] if path.startswith("/") and len(path.split("/")) > 1 else ""
-        if path == "/healthz":
-            return await self.app(scope, receive, send)
-        if not hmac.compare_digest(seg.encode(), SECRET.encode()):
-            return await self._reply(send, 404, b"Not found")
-        if API_KEY and path.startswith(f"/{SECRET}/mcp"):
-            auth = dict(scope["headers"]).get(b"authorization", b"").decode()
-            if not hmac.compare_digest(auth.encode(), f"Bearer {API_KEY}".encode()):
-                return await self._reply(send, 401, b"Unauthorized")
-        return await self.app(scope, receive, send)
-
-
-if __name__ == "__main__":
-    if TRANSPORT == "http":
-        import uvicorn
-        # access_log o'chirilgan: maxfiy yo'l loglarga tushmasin
-        uvicorn.run(Guard(mcp.streamable_http_app()), host="0.0.0.0",
-                    port=int(os.environ.get("PORT", "8000")),
-                    proxy_headers=True, forwarded_allow_ips="*", access_log=False)
-    else:
-        mcp.run()
+@mcp.tool(annotations=_RO)
+async def find_in_notion_page(notion_url: str, query: str, context_chars: int = 800) -> str:
+    """Notion sahifasini to'liq yuklab, mos bo'limlarni qidiradi."""
+    payload = json.loads(await fetch_notion_page(notion_url, max_chars=500000, format="markdown_tree"))
+    content = payload.get("content") or ""
+    context_chars = max(100, min(int(context_chars), 5000))
+    matches = []
+    for match in re.finditer(re.escape(query), content, flags=re.IGNORECASE):
+        a, b = max(0, match.start() - context_chars), min(len(content), match.end() + context_chars)
+        matches.append({"offset": match.start(), "context": content[a:b]})
+    return json.dumps({"success": True, "query": query, "matches": matches}, ensure_ascii=False, indent=2)
