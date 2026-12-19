@@ -202,40 +202,87 @@ def _safe_archive_target(out: pathlib.Path, member_name: str) -> pathlib.Path | 
 
 
 def _extract(content: bytes, name: str) -> tuple[pathlib.Path, list[str]]:
+    """ZIP/7z/RAR/TAR arxivlarini xavfsiz ochadi; buzilgan ZIP uchun 7z fallback."""
     out = pathlib.Path(tempfile.mkdtemp(dir=WORKDIR))
     lower_name = (name or "").lower()
+    def validate_and_copy(entries):
+        count = 0
+        for member_name, raw, is_dir in entries:
+            target = _safe_archive_target(out, member_name)
+            if target is None:
+                raise ValueError("Arxiv ichida xavfli fayl yo'li aniqlandi.")
+            count += 1
+            if count > 2000:
+                raise ValueError("Arxivda fayllar juda ko'p.")
+            if is_dir:
+                target.mkdir(parents=True, exist_ok=True)
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(raw)
     try:
-        if lower_name.endswith(".7z") :
-            with py7zr.SevenZipFile(io.BytesIO(content), mode="r") as archive:
-                infos = archive.list()
-                if len(infos) > 2000 or sum(int(getattr(i, "uncompressed", 0) or 0) for i in infos) > MAX_UNZIPPED_BYTES:
+        if lower_name.endswith((".tar.gz", ".tgz")):
+            import tarfile
+            with tarfile.open(fileobj=io.BytesIO(content), mode="r:gz") as archive:
+                members = archive.getmembers()
+                if len(members) > 2000 or sum(max(0, m.size) for m in members) > MAX_UNZIPPED_BYTES:
                     raise ValueError("Arxiv juda katta yoki fayllari juda ko'p.")
-                for info in infos:
-                    if getattr(info, "is_symlink", False):
-                        raise ValueError("Arxiv ichidagi symlink fayllar qabul qilinmaydi.")
-                    if _safe_archive_target(out, info.filename) is None:
-                        raise ValueError("Arxiv ichida xavfli fayl yo'li aniqlandi.")
-                archive.extractall(path=out)
+                entries = []
+                for member in members:
+                    if member.issym() or member.islnk():
+                        raise ValueError("Arxiv ichidagi linklar qabul qilinmaydi.")
+                    if member.isdir():
+                        entries.append((member.name, b"", True))
+                    elif member.isfile():
+                        stream = archive.extractfile(member)
+                        entries.append((member.name, stream.read() if stream else b"", False))
+                validate_and_copy(entries)
+        elif lower_name.endswith(".7z"):
+            try:
+                with py7zr.SevenZipFile(io.BytesIO(content), mode="r") as archive:
+                    infos = archive.list()
+                    if len(infos) > 2000 or sum(int(getattr(x, "uncompressed", 0) or 0) for x in infos) > MAX_UNZIPPED_BYTES:
+                        raise ValueError("Arxiv juda katta yoki fayllari juda ko'p.")
+                    for info in infos:
+                        if getattr(info, "is_symlink", False) or _safe_archive_target(out, info.filename) is None:
+                            raise ValueError("Arxiv ichida xavfli fayl yo'li yoki symlink aniqlandi.")
+                    archive.extractall(path=out)
+            except Exception as first_error:
+                try:
+                    import patoolib
+                    with tempfile.NamedTemporaryFile(suffix=".7z", delete=False) as tmp:
+                        tmp.write(content)
+                        archive_path = pathlib.Path(tmp.name)
+                    try:
+                        patoolib.extract_archive(str(archive_path), outdir=str(out), verbosity=-1)
+                    finally:
+                        archive_path.unlink(missing_ok=True)
+                except Exception:
+                    raise ValueError(f"7z ochilmadi: {first_error}")
         elif lower_name.endswith(".rar") or content.startswith(b"Rar!"):
             with tempfile.NamedTemporaryFile(suffix=".rar", delete=False) as tmp:
                 tmp.write(content)
                 archive_path = pathlib.Path(tmp.name)
             try:
-                with rarfile.RarFile(str(archive_path)) as archive:
-                    infos = archive.infolist()
-                    if len(infos) > 2000 or sum(int(i.file_size or 0) for i in infos) > MAX_UNZIPPED_BYTES:
-                        raise ValueError("Arxiv juda katta yoki fayllari juda ko'p.")
-                    for info in infos:
-                        target = _safe_archive_target(out, info.filename)
-                        if target is None:
-                            raise ValueError("Arxiv ichida xavfli fayl yo'li aniqlandi.")
-                        if info.is_symlink():
-                            raise ValueError("Arxiv ichidagi symlink fayllar qabul qilinmaydi.")
-                        if info.is_dir():
-                            target.mkdir(parents=True, exist_ok=True)
-                        else:
-                            target.parent.mkdir(parents=True, exist_ok=True)
-                            target.write_bytes(archive.read(info))
+                try:
+                    with rarfile.RarFile(str(archive_path)) as archive:
+                        infos = archive.infolist()
+                        if len(infos) > 2000 or sum(int(i.file_size or 0) for i in infos) > MAX_UNZIPPED_BYTES:
+                            raise ValueError("Arxiv juda katta yoki fayllari juda ko'p.")
+                        for info in infos:
+                            target = _safe_archive_target(out, info.filename)
+                            if target is None or info.is_symlink():
+                                raise ValueError("Arxiv ichida xavfli yo'l yoki symlink aniqlandi.")
+                            if info.is_dir():
+                                target.mkdir(parents=True, exist_ok=True)
+                            else:
+                                target.parent.mkdir(parents=True, exist_ok=True)
+                                target.write_bytes(archive.read(info))
+                except Exception as first_error:
+                    try:
+                        import patoolib
+                        patoolib.extract_archive(str(archive_path), outdir=str(out), verbosity=-1)
+                    except Exception:
+                        raise ValueError(f"RAR ochilmadi (unrar/bsdtar/patool talab qilinishi mumkin): {first_error}")
             finally:
                 archive_path.unlink(missing_ok=True)
         else:
@@ -247,15 +294,25 @@ def _extract(content: bytes, name: str) -> tuple[pathlib.Path, list[str]]:
                     for info in infos:
                         target = _safe_archive_target(out, info.filename)
                         if target is None:
-                            continue
+                            raise ValueError("Arxiv ichida xavfli fayl yo'li aniqlandi.")
                         if info.is_dir():
                             target.mkdir(parents=True, exist_ok=True)
                         else:
+                            try:
+                                raw = archive.read(info)
+                            except Exception:
+                                # CRC/truncated ZIP recovery through py7zr.
+                                with py7zr.SevenZipFile(io.BytesIO(content), mode="r") as fallback:
+                                    fallback.extractall(path=out)
+                                break
                             target.parent.mkdir(parents=True, exist_ok=True)
-                            target.write_bytes(archive.read(info))
-            except zipfile.BadZipFile:
-                safe = pathlib.Path(name.replace("\\", "/")).name or "file.bin"
-                (out / safe).write_bytes(content)
+                            target.write_bytes(raw)
+            except zipfile.BadZipFile as first_error:
+                try:
+                    with py7zr.SevenZipFile(io.BytesIO(content), mode="r") as fallback:
+                        fallback.extractall(path=out)
+                except Exception:
+                    raise ValueError(f"ZIP ochilmadi: {first_error}")
     except (py7zr.exceptions.ArchiveError, rarfile.Error) as exc:
         raise ValueError(f"Arxivni ochib bo'lmadi: {exc}") from exc
     files = sorted(str(p.relative_to(out)).replace("\\", "/") for p in out.rglob("*") if p.is_file())
@@ -263,7 +320,6 @@ def _extract(content: bytes, name: str) -> tuple[pathlib.Path, list[str]]:
     if len(files) > 2000 or total_size > MAX_UNZIPPED_BYTES:
         raise ValueError("Ochilgan arxiv juda katta yoki fayllari juda ko'p.")
     return out, files
-
 
 def _decode_text_bytes(raw: bytes) -> str:
     """Matn fayllari uchun keng tarqalgan encoding fallback."""
