@@ -983,11 +983,17 @@ async def fetch_notion_page(notion_url: str, max_chars: int = 30000, format: str
 
         pending = []
         for block in blocks.values():
-            pending.extend(x for x in (block.get("content") or []) if isinstance(x, str))
+            pending.extend((child_id, 1) for child_id in (block.get("content") or []) if isinstance(child_id, str))
         visited = set()
         while pending:
-            batch = list(dict.fromkeys(x for x in pending if x not in visited and x not in blocks))[:100]
+            batch_depth = {}
+            for child_id, depth in pending:
+                if depth <= 12 and child_id not in visited and child_id not in blocks:
+                    batch_depth.setdefault(child_id, depth)
+                if len(batch_depth) >= 100:
+                    break
             pending = []
+            batch = list(batch_depth)
             if not batch:
                 break
             visited.update(batch)
@@ -1004,10 +1010,12 @@ async def fetch_notion_page(notion_url: str, max_chars: int = 30000, format: str
                 for index, entry in enumerate(child_data.get("results") or []):
                     if index < len(batch):
                         child_map[batch[index]] = entry
-            for block_id, entry in child_map.items():
+            for child_id, entry in child_map.items():
                 block = _notion_unwrap(entry)
-                blocks[block_id] = block
-                pending.extend(x for x in (block.get("content") or []) if isinstance(x, str) and x not in visited and x not in blocks)
+                blocks[child_id] = block
+                pending.extend((nested_id, batch_depth.get(child_id, 12) + 1)
+                               for nested_id in (block.get("content") or [])
+                               if isinstance(nested_id, str) and nested_id not in visited and nested_id not in blocks)
 
     root = blocks.get(page_id) or {}
     root_ids = root.get("content") or [x for x in blocks if x != page_id]
