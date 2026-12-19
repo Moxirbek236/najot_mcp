@@ -163,7 +163,7 @@ async def api_get(path: str, query: dict | None = None) -> str:
 
 
 MAX_UNZIPPED_BYTES = 100 * 1024 * 1024
-TEXT_EXT = {".py", ".txt", ".md", ".json", ".js", ".ts", ".html", ".css", ".c", ".h", ".cpp",
+TEXT_EXT = {".py", ".txt", ".md", ".json", ".js", ".ts", ".html", ".css", ".c", ".c++", ".cc", ".hpp", ".cpp", ".fprg",
             ".java", ".cs", ".go", ".php", ".sql", ".csv", ".xml", ".yml", ".yaml"}
 
 
@@ -265,20 +265,43 @@ def _extract(content: bytes, name: str) -> tuple[pathlib.Path, list[str]]:
     return out, files
 
 
-def _read_texts(folder: pathlib.Path, names: list[str], budget: int) -> tuple[list[dict], int]:
-    """Ochilgan fayllar ro'yxati; matnli/kod fayllarining mazmuni budget (belgi) doirasida qo'shiladi."""
-    items = []
+def _decode_text_bytes(raw: bytes) -> str:
+    """Matn fayllari uchun keng tarqalgan encoding fallback."""
+    for encoding in ("utf-8-sig", "cp1251", "latin-1"):
+        try:
+            return raw.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+def _is_ignored_archive_path(name: str) -> bool:
+    parts = pathlib.PurePosixPath(name.replace("\\\\", "/")).parts
+    return any(part == "__MACOSX" or part.startswith("._") for part in parts)
+
+
+def _read_texts(folder: pathlib.Path, names: list[str], budget: int) -> tuple[list[dict], int, list[str]]:
+    """Matnli fayllarni UTF-8/cp1251/latin-1 bilan o'qiydi; limit bo'lsa aniq yo'l beradi."""
+    items, ignored = [], []
     for n in names:
+        if _is_ignored_archive_path(n):
+            ignored.append(n)
+            continue
         item = {"path": n}
-        if pathlib.Path(n).suffix.lower() in TEXT_EXT and budget > 0:
-            full = (folder / n).read_text(encoding="utf-8", errors="replace")
-            txt = full[:min(6000, budget)]
+        if pathlib.Path(n).suffix.lower() in TEXT_EXT:
+            raw = (folder / n).read_bytes()
+            full = _decode_text_bytes(raw)
+            txt = full[:max(0, min(6000, budget))]
             budget -= len(txt)
             item["content"] = txt
             if len(full) > len(txt):
-                item["truncated"] = True  # to'liq o'qish uchun read_unzipped_file
+                item["truncated"] = True
+                item["full_read_tool"] = "read_unzipped_file"
+                item["full_read_args"] = {"folder": str(folder), "relative_path": n}
+            if budget <= 0 and len(full) > len(txt):
+                item["truncated"] = True
         items.append(item)
-    return items, budget
+    return items, budget, ignored
 
 
 @mcp.tool(annotations=_RO)
@@ -308,7 +331,7 @@ def read_unzipped_file(folder: str, relative_path: str) -> str:
     target = (base / relative_path).resolve()
     if not target.is_relative_to(base):
         raise ValueError("Papkadan tashqariga chiqib bo'lmaydi.")
-    return _trim(target.read_text(encoding="utf-8", errors="replace"))
+    return _trim(_decode_text_bytes(target.read_bytes()))
 
 
 # ---------------------------------------------------------------------------
@@ -478,60 +501,123 @@ async def submit_homework_review(
 
 
 @mcp.tool(annotations=_RO)
-async def find_unchecked_homework(group_id: int) -> str:
+async def find_unchecked_homework(group_id: int, include_reviewed: bool = False) -> str:
     """
-    Guruhda kamida 1 ta TEKSHIRILMAGAN (waitingHomeworkCount > 0) talabasi bor vazifalarni
-    qaytaradi: dars nomi, sanasi, muddati, nechta talaba kutayotgani va topshiriq havolalari.
-
-    AI tekshiruv protokoli: natijalarni bittalab ko'rib chiqing. Har bir talabaning ishini
-    alohida tahlil qiling; bir nechta talaba uchun umumiy xulosa yozmang. Bir talabaning
-    tahlilini ustozga ko'rsatib, ustoz izoh va ballni belgilamaguncha keyingi talabaga o'tmang.
-    ERP ga izoh yoki baho yozmang.
+    Waiting/resubmitted vazifalarni chiqaradi. Oxirgi chat xabari va status asosida
+    allaqachon ko'rib chiqilgan talabalar default ro'yxatdan chiqariladi.
     """
-    import re
     found, page, total = [], 1, None
+
+    def rows_from(payload):
+        if isinstance(payload, list):
+            return payload
+        if isinstance(payload, dict):
+            for key in ("data", "results", "items", "homework", "rows"):
+                value = payload.get(key)
+                if isinstance(value, list):
+                    return value
+                if isinstance(value, dict):
+                    nested = rows_from(value)
+                    if nested:
+                        return nested
+        return []
+
+    def student_id_of(row):
+        for key in ("studentId", "student_id", "userId", "id"):
+            value = row.get(key)
+            if isinstance(value, int) and value > 0:
+                return value
+        student = row.get("student") or row.get("user") or {}
+        value = student.get("id") if isinstance(student, dict) else None
+        return value if isinstance(value, int) and value > 0 else None
+
     while True:
         r = await _rel(f"/groups/{group_id}/homework", {"page": page, "perPage": 50})
         if r.status_code != 200:
             return _render(r)
-        data = (r.json() or {}).get("data") or {}
-        items = data.get("homework") or []
+        payload = r.json() or {}
+        data = payload.get("data") or {}
+        items = data.get("homework") or rows_from(data)
         total = data.get("total", len(items))
         for hw in items:
             lesson = hw.get("lesson") or {}
             desc = (hw.get("homeworkInfo") or {}).get("desc") or ""
             homework_id = hw.get("id")
-            # Status 1 = kutayotgan, status 2 = qayta topshirilgan/qaytarilgan.
-            # Ikkalasini ham so'raymiz: waitingHomeworkCount nol bo'lsa ham resubmission bo'lishi mumkin.
             status_results = {}
-            for status_code, status_name in ((1, "waiting"), (2, "resubmitted")):
+            students = {}
+            for status_code, status_name in ((1, "waiting"), (2, "resubmitted"), (3, "accepted")):
                 rr = await _rel(f"/homework/{homework_id}/results",
                                 _clean({"id": homework_id, "status": status_code}))
-                if rr.status_code == 200:
+                if rr.status_code != 200:
+                    status_results[status_name] = {"httpStatus": rr.status_code, "error": rr.text[:500]}
+                    continue
+                try:
+                    result_payload = rr.json()
+                except Exception:
+                    result_payload = {}
+                status_results[status_name] = result_payload
+                for row in rows_from(result_payload):
+                    sid = student_id_of(row)
+                    if sid:
+                        students[sid] = {"row": row, "status": status_code}
+
+            student_details = []
+            for sid, meta in students.items():
+                chat_response = await _rel(f"/homework/{homework_id}/chats", {"studentId": sid})
+                chats = []
+                if chat_response.status_code == 200:
                     try:
-                        status_results[status_name] = rr.json()
+                        chat_data = (chat_response.json() or {}).get("data") or {}
+                        chats = chat_data.get("homeworkChats") or chat_data.get("chats") or []
                     except Exception:
-                        status_results[status_name] = {"raw": rr.text}
-                else:
-                    status_results[status_name] = {"httpStatus": rr.status_code, "error": rr.text[:1000]}
+                        chats = []
+                chats = sorted(chats, key=lambda x: str(x.get("createdAt") or ""))
+                last = chats[-1] if chats else {}
+                sender = last.get("sender") or {}
+                last_from = "teacher" if sender.get("userType") == 1 else (
+                    "student" if sender.get("userType") == 2 else "other" if last else None
+                )
+                status_value = meta["row"].get("status", meta["status"])
+                already_reviewed = status_value in (2, 3) or (
+                    last_from == "teacher" and any(
+                        (chat.get("sender") or {}).get("userType") == 2
+                        and str(chat.get("createdAt") or "") < str(last.get("createdAt") or "")
+                        for chat in chats[:-1]
+                    )
+                )
+                detail = {
+                    "studentId": sid,
+                    "student": meta["row"].get("student") or meta["row"].get("user") or meta["row"],
+                    "status": status_value,
+                    "already_reviewed": already_reviewed,
+                    "last_message_from": last_from,
+                    "last_score": last.get("score", meta["row"].get("score")),
+                    "reviewed_at": last.get("createdAt") if already_reviewed and last_from == "teacher"
+                                   else meta["row"].get("reviewedAt") or meta["row"].get("checkedAt"),
+                }
+                if include_reviewed or not already_reviewed:
+                    student_details.append(detail)
+
             found.append({
                 "homeworkId": homework_id,
                 "lessonId": lesson.get("id"),
                 "lesson": lesson.get("name"),
                 "lessonDate": lesson.get("date"),
                 "deadline": hw.get("deadline"),
-                "waitingCount": hw.get("waitingHomeworkCount") or 0,
+                "waitingCount": sum(1 for x in student_details if not x["already_reviewed"]),
                 "resubmissionCount": hw.get("resubmittedHomeworkCount") or hw.get("returnedHomeworkCount") or 0,
                 "studentsCount": hw.get("studentsCount"),
                 "acceptedCount": hw.get("acceptedHomeworkCount"),
                 "taskLinks": re.findall(r'href="([^"]+)"', desc),
                 "studentResults": status_results,
+                "students": student_details,
             })
         if not items or page * 50 >= total:
             break
         page += 1
-    return json.dumps({"groupId": group_id, "totalHomeworks": total, "withUnchecked": found},
-                      ensure_ascii=False, indent=2)
+    return json.dumps({"groupId": group_id, "totalHomeworks": total, "include_reviewed": include_reviewed,
+                       "withUnchecked": found}, ensure_ascii=False, indent=2)
+
 
 @mcp.tool(annotations=_RO)
 async def get_group_students_count(group_id: int) -> str:
@@ -607,7 +693,7 @@ async def get_student_submission(homework_id: int, student_id: int, max_chars: i
                 else:
                     folder, names = _extract(content, a.get("origName") or key)
                     entry["folder"] = str(folder)
-                    entry["files"], budget = _read_texts(folder, names, budget)
+                    entry["files"], budget, entry["ignored"] = _read_texts(folder, names, budget)
             except Exception as e:  # noqa: BLE001
                 entry["error"] = str(e)
             attachments.append(entry)
@@ -620,7 +706,7 @@ async def get_student_submission(homework_id: int, student_id: int, max_chars: i
 
 
 @mcp.tool(annotations=_RO)
-async def screenshot_notion_page(notion_url: str, full_page: bool = True, wait_ms: int = 1200):
+async def screenshot_notion_page(notion_url: str, full_page: bool = True, wait_ms: int = 1200, expand_toggles: bool = False):
     """
     Ommaga ochiq Notion sahifasini Chromium'da screenshot qiladi.
     Faqat public Notion URL'lari; login yoki workspace ruxsatini chetlab o'tmaydi.
@@ -653,7 +739,7 @@ async def screenshot_notion_page(notion_url: str, full_page: bool = True, wait_m
                 locale="en-US",
             )
             page = await context.new_page()
-            page.set_default_timeout(4000)
+            page.set_default_timeout(30000)
 
             async def guard_request(route):
                 request = route.request
@@ -688,7 +774,43 @@ async def screenshot_notion_page(notion_url: str, full_page: bool = True, wait_m
             if wait_ms:
                 await page.wait_for_timeout(wait_ms)
 
-            screenshot = await page.screenshot(full_page=bool(full_page), type="png", timeout=5000)
+            if expand_toggles:
+                # Faqat sahifa ichidagi toggle boshqaruvlarini ochamiz; tashqi havolalarga o'tmaymiz.
+                for _ in range(12):
+                    toggles = page.locator('[aria-expanded="false"]')
+                    count = min(await toggles.count(), 200)
+                    if not count:
+                        break
+                    changed = False
+                    for index in range(count):
+                        try:
+                            item = toggles.nth(index)
+                            if await item.is_visible():
+                                await item.click(timeout=1500)
+                                changed = True
+                        except Exception:
+                            continue
+                    if not changed:
+                        break
+
+            screenshot = None
+            screenshot_error = None
+            for attempt in range(2):
+                try:
+                    screenshot = await page.screenshot(
+                        full_page=bool(full_page),
+                        type="png",
+                        timeout=30000,
+                        animations="disabled",
+                        caret="hide",
+                    )
+                    break
+                except Exception as exc:
+                    screenshot_error = exc
+                    if attempt == 0:
+                        await page.wait_for_timeout(500)
+            if screenshot is None:
+                raise RuntimeError(f"Screenshot 2 urinishda ham bajarilmadi: {screenshot_error}")
             note = "Public Notion sahifasi screenshoti."
             if navigation_error:
                 note += f" Sahifani ochishda xabar: {navigation_error}"
