@@ -163,7 +163,7 @@ async def api_get(path: str, query: dict | None = None) -> str:
 
 
 MAX_UNZIPPED_BYTES = 100 * 1024 * 1024
-TEXT_EXT = {".py", ".txt", ".md", ".json", ".js", ".ts", ".html", ".css", ".c", ".c++", ".cc", ".hpp", ".cpp", ".fprg",
+TEXT_EXT = {".py", ".txt", ".md", ".json", ".js", ".ts", ".html", ".css", ".c", ".c++", ".cc", ".h", ".hpp", ".cpp", ".fprg",
             ".java", ".cs", ".go", ".php", ".sql", ".csv", ".xml", ".yml", ".yaml"}
 
 
@@ -332,7 +332,7 @@ def _decode_text_bytes(raw: bytes) -> str:
 
 
 def _is_ignored_archive_path(name: str) -> bool:
-    parts = pathlib.PurePosixPath(name.replace("\\\\", "/")).parts
+    parts = pathlib.PurePosixPath(name.replace("\\", "/")).parts
     return any(part == "__MACOSX" or part.startswith("._") for part in parts)
 
 
@@ -374,8 +374,8 @@ async def download_and_unzip(file_url_or_path: str, max_chars: int = 20000) -> s
     if len(content) > MAX_ZIP_BYTES:
         return "Fayl juda katta (50MB dan oshdi)."
     out, names = _extract(content, file_url_or_path)
-    files, _ = _read_texts(out, names, max_chars)
-    return _trim(json.dumps({"folder": str(out), "files": files}, ensure_ascii=False, indent=2))
+    files, _, ignored = _read_texts(out, names, max_chars)
+    return _trim(json.dumps({"folder": str(out), "files": files, "ignored": ignored}, ensure_ascii=False, indent=2))
 
 
 @mcp.tool(annotations=_RO)
