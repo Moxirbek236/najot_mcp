@@ -1029,7 +1029,9 @@ async def fetch_notion_page(notion_url: str, max_chars: int = 30000, format: str
             elif kind in ("numbered_list", "numbered_list_item"):
                 line = f"{indent}1. {value}"
             elif kind == "code":
-                line = f"{indent}CODE[{(blocks.get(node['id'], {}).get('properties') or {}).get('language', 'text')}]: {value}"
+                language_value = (blocks.get(node["id"], {}).get("properties") or {}).get("language", "text")
+                language = _notion_rich_text(language_value) or "text"
+                line = indent + "```" + language + "\n" + indent + value + "\n" + indent + "```"
             else:
                 line = f"{indent}{value}" if value else ""
             if line:
