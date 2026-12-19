@@ -634,7 +634,11 @@ async def find_unchecked_homework(group_id: int, include_reviewed: bool = False)
                     "student" if sender.get("userType") == 2 else "other" if last else None
                 )
                 status_value = meta["row"].get("status", meta["status"])
-                already_reviewed = status_value in (2, 3) or (
+                try:
+                    status_number = int(status_value)
+                except (TypeError, ValueError):
+                    status_number = meta["status"]
+                already_reviewed = status_number in (2, 3) or (
                     last_from == "teacher" and any(
                         (chat.get("sender") or {}).get("userType") == 2
                         and str(chat.get("createdAt") or "") < str(last.get("createdAt") or "")
